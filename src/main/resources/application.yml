@@ -42,6 +42,13 @@ jwt:
   secret: patient-io-record-jwt-secret-key-2026-very-secure
   expiration: 604800 # 7天，单位秒
 
+# 告警处置策略
+alert:
+  # 责任护士上报「已处理」后，超过该小时数未复核则自动关闭（关闭方式记为 AUTO）
+  auto-close-hours: 6
+  # 已关闭告警快照保留天数，供事后追溯
+  history-days: 30
+
 # RBAC 角色权限
 # enforce=false：影子模式，只记录 [RBAC-SHADOW] 日志，仍按旧闸门放行（上线前比对用）
 # enforce=true ：按角色授权强制鉴权，缺权限直接 403 并写审计

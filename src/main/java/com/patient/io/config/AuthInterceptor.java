@@ -92,13 +92,8 @@ public class AuthInterceptor implements HandlerInterceptor {
      */
     private void applyTenantContext(HttpServletRequest request, String role, Long tokenHospitalId) {
         if ("SUPER_ADMIN".equals(role)) {
-            // 超管可从请求头动态切换目标医院
-            String headerHospId = request.getHeader("X-Hospital-Id");
-            if (StrUtil.isNotBlank(headerHospId) && !"0".equals(headerHospId) && !"null".equalsIgnoreCase(headerHospId)) {
-                TenantContext.setHospitalId(Long.parseLong(headerHospId));
-            } else {
-                TenantContext.setHospitalId(null); // 为空则不带过滤，查看全局
-            }
+            // 登录时已通过租户文本框确定并写入 Token，登录后不可通过请求头动态切换
+            TenantContext.setHospitalId(tokenHospitalId);
         } else if ("HOSPITAL_ADMIN".equals(role)) {
             // 医院管理员强行绑定其专属 hospitalId，杜绝越权
             TenantContext.setHospitalId(tokenHospitalId);

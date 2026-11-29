@@ -41,10 +41,26 @@ public class AdminAuthController {
 
     @PostMapping("/login")
     public Result<Map<String, Object>> login(@RequestBody LoginRequest req) {
+        if (req == null || req.getUsername() == null || req.getUsername().trim().isEmpty()) {
+            throw new BusinessException("请输入登录账号");
+        }
+        if (req.getPassword() == null || req.getPassword().isEmpty()) {
+            throw new BusinessException("请输入登录密码");
+        }
+
+        String username = req.getUsername().trim();
+        String tenantInput = req.getTenant() != null ? req.getTenant().trim() : "";
+
+        // 0. 若手动录入了租户，先解析对应的医院租户（支持医院编码或医院全称）
+        Hospital inputHospital = null;
+        if (!tenantInput.isEmpty()) {
+            inputHospital = resolveTenantHospital(tenantInput);
+        }
+
         // 1. 先尝试通过系统管理员表登录
         SysAdminUser user = adminUserMapper.selectOne(
                 new LambdaQueryWrapper<SysAdminUser>()
-                        .eq(SysAdminUser::getUsername, req.getUsername())
+                        .eq(SysAdminUser::getUsername, username)
         );
 
         if (user != null) {
@@ -58,12 +74,40 @@ public class AdminAuthController {
                 throw new BusinessException("账号或密码错误");
             }
 
+            boolean isSuperAdmin = "SUPER_ADMIN".equals(user.getRole());
+            Long loginHospitalId;
+            String loginHospitalName;
+            String loginHospitalCode = "";
+
+            if (isSuperAdmin) {
+                // 平台超管：录入租户则锁定该租户视图；留空则进入平台全网总览
+                if (inputHospital != null) {
+                    loginHospitalId = inputHospital.getId();
+                    loginHospitalName = inputHospital.getHospitalName();
+                    loginHospitalCode = inputHospital.getHospitalCode() != null ? inputHospital.getHospitalCode() : "";
+                } else {
+                    loginHospitalId = null;
+                    loginHospitalName = "平台全网总览";
+                }
+            } else {
+                // 医院管理员必须录入所属租户，且必须与账号绑定医院一致
+                if (inputHospital == null) {
+                    throw new BusinessException("请输入所属医院租户编码或名称");
+                }
+                if (user.getHospitalId() == null || !user.getHospitalId().equals(inputHospital.getId())) {
+                    throw new BusinessException("该账号不属于所录入的医院租户");
+                }
+                loginHospitalId = inputHospital.getId();
+                loginHospitalName = inputHospital.getHospitalName();
+                loginHospitalCode = inputHospital.getHospitalCode() != null ? inputHospital.getHospitalCode() : "";
+            }
+
             // 构造 Claims 并生成 Token
             Map<String, Object> claims = new HashMap<>();
             claims.put("userId", user.getId());
             claims.put("role", user.getRole());
             claims.put("username", user.getUsername());
-            claims.put("hospitalId", user.getHospitalId());
+            claims.put("hospitalId", loginHospitalId);
             claims.put("utype", "ADMIN");
 
             String token = jwtUtils.generateToken(claims);
@@ -74,15 +118,10 @@ public class AdminAuthController {
             resp.put("role", user.getRole());
             resp.put("username", user.getUsername());
             resp.put("realName", user.getRealName());
-            resp.put("hospitalId", user.getHospitalId());
+            resp.put("hospitalId", loginHospitalId);
+            resp.put("hospitalName", loginHospitalName);
+            resp.put("hospitalCode", loginHospitalCode);
             attachRbac(resp, "ADMIN", user.getId());
-
-            if (user.getHospitalId() != null) {
-                Hospital h = hospitalMapper.selectById(user.getHospitalId());
-                resp.put("hospitalName", h != null ? h.getHospitalName() : "");
-            } else {
-                resp.put("hospitalName", "平台全网总览");
-            }
 
             return Result.success(resp);
         }
@@ -90,7 +129,7 @@ public class AdminAuthController {
         // 2. 尝试通过医护名册表登录（工号登录）
         Nurse nurse = nurseMapper.selectOne(
                 new LambdaQueryWrapper<Nurse>()
-                        .eq(Nurse::getJobNumber, req.getUsername().trim())
+                        .eq(Nurse::getJobNumber, username)
         );
 
         if (nurse != null) {
@@ -100,7 +139,7 @@ public class AdminAuthController {
 
             // 护士初始密码默认为 123456 或手机号后6位
             String pwd = req.getPassword() != null ? req.getPassword().trim() : "";
-            boolean pwdMatch = "123456".equals(pwd) 
+            boolean pwdMatch = "123456".equals(pwd)
                     || (nurse.getPhone() != null && nurse.getPhone().length() >= 6 && nurse.getPhone().endsWith(pwd))
                     || nurse.getJobNumber().equals(pwd);
 
@@ -108,11 +147,19 @@ public class AdminAuthController {
                 throw new BusinessException("工号或密码错误（默认初始密码为 123456）");
             }
 
+            // 医护人员必须录入所属租户，且必须与档案所属医院一致
+            if (inputHospital == null) {
+                throw new BusinessException("请输入所属医院租户编码或名称");
+            }
+            if (nurse.getHospitalId() == null || !nurse.getHospitalId().equals(inputHospital.getId())) {
+                throw new BusinessException("该工号不属于所录入的医院租户");
+            }
+
             Map<String, Object> claims = new HashMap<>();
             claims.put("userId", nurse.getId());
             claims.put("role", nurse.getRole());
             claims.put("username", nurse.getJobNumber());
-            claims.put("hospitalId", nurse.getHospitalId());
+            claims.put("hospitalId", inputHospital.getId());
             claims.put("wardId", nurse.getWardId());
             claims.put("utype", "NURSE");
 
@@ -124,8 +171,9 @@ public class AdminAuthController {
             resp.put("role", nurse.getRole());
             resp.put("username", nurse.getJobNumber());
             resp.put("realName", nurse.getRealName());
-            resp.put("hospitalId", nurse.getHospitalId());
-            resp.put("hospitalName", nurse.getHospitalName() != null ? nurse.getHospitalName() : "第一人民医院（示范本部）");
+            resp.put("hospitalId", inputHospital.getId());
+            resp.put("hospitalName", inputHospital.getHospitalName());
+            resp.put("hospitalCode", inputHospital.getHospitalCode() != null ? inputHospital.getHospitalCode() : "");
             resp.put("deptId", nurse.getDeptId());
             resp.put("department", nurse.getDepartment());
             resp.put("building", nurse.getBuilding() != null ? nurse.getBuilding() : nurse.getDepartment());
@@ -137,6 +185,26 @@ public class AdminAuthController {
         }
 
         throw new BusinessException("账号或密码错误");
+    }
+
+    /**
+     * 按手动录入的租户标识（医院编码或医院名称）查找启用中的医院租户
+     */
+    private Hospital resolveTenantHospital(String tenantInput) {
+        Hospital h = hospitalMapper.selectOne(
+                new LambdaQueryWrapper<Hospital>()
+                        .eq(Hospital::getHospitalCode, tenantInput)
+                        .or()
+                        .eq(Hospital::getHospitalName, tenantInput)
+                        .last("LIMIT 1")
+        );
+        if (h == null) {
+            throw new BusinessException("未找到对应的医院租户，请核对租户编码或名称");
+        }
+        if (h.getStatus() != null && h.getStatus() != 1) {
+            throw new BusinessException("该医院租户已停用，请联系平台管理员");
+        }
+        return h;
     }
 
     /**
@@ -222,6 +290,7 @@ public class AdminAuthController {
 
     @Data
     public static class LoginRequest {
+        private String tenant;
         private String username;
         private String password;
     }

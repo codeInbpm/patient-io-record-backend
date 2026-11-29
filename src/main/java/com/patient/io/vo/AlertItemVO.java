@@ -32,13 +32,38 @@ public class AlertItemVO {
     /** 前端定位用：patient / infusion / assignment / handover */
     private String target;
 
-    /** OPEN / ACKED / CLOSED */
+    /** OPEN / NOTIFIED / ACKED / RESOLVED / CLOSED */
     private String status;
     private String statusLabel;
     private String ownerName;
     private LocalDateTime ackTime;
     private LocalDateTime closeTime;
     private String note;
+
+    /** 责任护士（第一责任人） */
+    private Long assigneeId;
+    private String assigneeName;
+    /** 患者当前的责任护士（来自 nurse_patient_relation，实时事实，未通知时也有值） */
+    private Long primaryNurseId;
+    private String primaryNurseName;
+    private LocalDateTime notifiedAt;
+    private LocalDateTime acceptTime;
+    private LocalDateTime resolveTime;
+    /** 到点自动关闭的时间；为空表示未进入待关闭阶段 */
+    private LocalDateTime autoCloseAt;
+
+    /** REVIEW-手动复核关闭 / AUTO-超时自动关闭 / FORCE-管理者强制关闭 */
+    private String closeMode;
+    private String closeModeLabel;
+    private String closeReason;
+    private String closeNote;
+    private String closeMeasures;
+    private Boolean bedsideVerified;
+    private String closerName;
+    private String closerRole;
+
+    /** true 表示业务数据已恢复、由处置快照还原出来的历史条目 */
+    private boolean archived;
 
     private LocalDateTime occurredAt;
     /** 已持续分钟 */

@@ -95,12 +95,58 @@ public class P0SchemaInitializer implements ApplicationRunner {
                     "KEY `idx_ward` (`ward_id`,`status`)" +
                     ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='告警处置状态'";
 
+    /** 告警处置需要补齐的列：列名 -> 列定义（责任人、通知回执、自动关闭、关闭方式、快照） */
+    private static final Map<String, String> ALERT_COLUMNS = new LinkedHashMap<>();
+
+    static {
+        ALERT_COLUMNS.put("assignee_id", "bigint DEFAULT NULL COMMENT '责任护士ID'");
+        ALERT_COLUMNS.put("assignee_name", "varchar(64) DEFAULT NULL COMMENT '责任护士姓名快照'");
+        ALERT_COLUMNS.put("notified_at", "datetime DEFAULT NULL COMMENT '通知时间'");
+        ALERT_COLUMNS.put("notify_count", "int NOT NULL DEFAULT '0' COMMENT '催办次数'");
+        ALERT_COLUMNS.put("accept_time", "datetime DEFAULT NULL COMMENT '责任护士接单时间'");
+        ALERT_COLUMNS.put("resolve_time", "datetime DEFAULT NULL COMMENT '护士上报已处理时间'");
+        ALERT_COLUMNS.put("auto_close_at", "datetime DEFAULT NULL COMMENT '自动关闭截止时间'");
+        ALERT_COLUMNS.put("close_mode", "varchar(16) DEFAULT NULL COMMENT 'REVIEW手动复核/AUTO自动关闭/FORCE强制关闭'");
+        ALERT_COLUMNS.put("close_reason", "varchar(32) DEFAULT NULL COMMENT '关闭原因枚举'");
+        ALERT_COLUMNS.put("close_note", "varchar(500) DEFAULT NULL COMMENT '关闭说明'");
+        ALERT_COLUMNS.put("close_measures", "varchar(200) DEFAULT NULL COMMENT '处置措施,逗号分隔'");
+        ALERT_COLUMNS.put("bedside_verified", "tinyint DEFAULT NULL COMMENT '是否床旁核实 1/0'");
+        ALERT_COLUMNS.put("closer_id", "bigint DEFAULT NULL COMMENT '实际关闭人ID'");
+        ALERT_COLUMNS.put("closer_name", "varchar(64) DEFAULT NULL COMMENT '实际关闭人姓名'");
+        ALERT_COLUMNS.put("closer_role", "varchar(32) DEFAULT NULL COMMENT '关闭人角色'");
+        ALERT_COLUMNS.put("snapshot", "mediumtext COMMENT '告警快照JSON,业务数据恢复后仍可追溯'");
+    }
+
+    /** 处置流水：只追加，不修改不删除 */
+    private static final String ALERT_ACTION_LOG_DDL =
+            "CREATE TABLE IF NOT EXISTS `alert_action_log` (" +
+                    "`id` bigint NOT NULL AUTO_INCREMENT," +
+                    "`hospital_id` bigint NOT NULL DEFAULT '1'," +
+                    "`alert_key` varchar(128) NOT NULL," +
+                    "`alert_type` varchar(32) DEFAULT NULL," +
+                    "`action` varchar(32) NOT NULL COMMENT 'NOTIFY/REMIND/ACCEPT/RESOLVE/REVIEW_CLOSE/AUTO_CLOSE/FORCE_CLOSE/REOPEN'," +
+                    "`from_status` varchar(16) DEFAULT NULL," +
+                    "`to_status` varchar(16) DEFAULT NULL," +
+                    "`operator_id` bigint DEFAULT NULL," +
+                    "`operator_name` varchar(64) DEFAULT NULL," +
+                    "`operator_role` varchar(32) DEFAULT NULL," +
+                    "`target_name` varchar(64) DEFAULT NULL COMMENT '被通知人/责任人快照'," +
+                    "`channel` varchar(32) DEFAULT NULL COMMENT 'WECHAT/INBOX/SYSTEM'," +
+                    "`note` varchar(500) DEFAULT NULL," +
+                    "`create_time` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP," +
+                    "PRIMARY KEY (`id`)," +
+                    "KEY `idx_key_time` (`alert_key`,`create_time`)," +
+                    "KEY `idx_hospital_time` (`hospital_id`,`create_time`)" +
+                    ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='告警处置流水（只追加）'";
+
     @Override
     public void run(ApplicationArguments args) {
         try {
             ensureTable("shift_handover", SHIFT_HANDOVER_DDL);
             ensureTable("alert_ack", ALERT_ACK_DDL);
+            ensureTable("alert_action_log", ALERT_ACTION_LOG_DDL);
             ensureFeedbackColumns();
+            ensureAlertColumns();
             log.info("P0 表结构自检完成");
         } catch (Exception e) {
             log.warn("P0 表结构自检未完成（可能是数据库账号缺少 DDL 权限），请手工执行 db/migration_p0.sql：{}", e.getMessage());
@@ -142,6 +188,33 @@ public class P0SchemaInitializer implements ApplicationRunner {
                     "SET r.ward_id = p.ward_id WHERE r.ward_id IS NULL");
         } catch (Exception e) {
             log.debug("反馈单病区回填跳过: {}", e.getMessage());
+        }
+    }
+
+    private void ensureAlertColumns() {
+        List<String> existing = jdbcTemplate.queryForList(
+                "SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'alert_ack'",
+                String.class);
+        if (existing.isEmpty()) {
+            log.warn("alert_ack 表不存在，跳过告警字段补齐");
+            return;
+        }
+        boolean added = false;
+        for (Map.Entry<String, String> entry : ALERT_COLUMNS.entrySet()) {
+            if (!existing.contains(entry.getKey())) {
+                jdbcTemplate.execute("ALTER TABLE `alert_ack` ADD COLUMN `"
+                        + entry.getKey() + "` " + entry.getValue());
+                added = true;
+                log.info("已为 alert_ack 补齐列 {}", entry.getKey());
+            }
+        }
+        // 历史数据兜底：只有 note 的老记录，关闭方式标记为手动，避免前台出现空标签
+        if (added) {
+            try {
+                jdbcTemplate.update("UPDATE alert_ack SET close_mode = 'FORCE' WHERE status = 'CLOSED' AND close_mode IS NULL");
+            } catch (Exception e) {
+                log.debug("历史告警关闭方式回填跳过: {}", e.getMessage());
+            }
         }
     }
 
