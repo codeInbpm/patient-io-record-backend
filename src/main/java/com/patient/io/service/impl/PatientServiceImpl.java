@@ -4,23 +4,35 @@ import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
 import com.patient.io.common.BusinessException;
+import com.patient.io.common.DictDefaults;
+import com.patient.io.common.ScopeContext;
+import com.patient.io.common.SimpleExcelExporter;
+import com.patient.io.common.SimpleExcelReader;
+import com.patient.io.common.TenantContext;
 import com.patient.io.common.UserContext;
 import com.patient.io.dto.NurseAssignDTO;
 import com.patient.io.dto.PatientCreateDTO;
 import com.patient.io.dto.PatientUpdateDTO;
 import com.patient.io.entity.*;
 import com.patient.io.mapper.*;
+import com.patient.io.service.DictService;
 import com.patient.io.service.PatientService;
+import com.patient.io.vo.DictItemVO;
+import com.patient.io.vo.PatientImportResultVO;
 import com.patient.io.vo.PatientVO;
 import org.springframework.beans.BeanUtils;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.multipart.MultipartFile;
 
+import java.io.IOException;
 import java.math.BigDecimal;
 import java.time.Duration;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
 import java.util.*;
 import java.util.stream.Collectors;
 
@@ -50,6 +62,9 @@ public class PatientServiceImpl extends ServiceImpl<PatientMapper, Patient> impl
 
     @Autowired
     private SysUserMapper userMapper;
+
+    @Autowired
+    private DictService dictService;
 
     @Override
     @Transactional(rollbackFor = Exception.class)
@@ -515,6 +530,603 @@ public class PatientServiceImpl extends ServiceImpl<PatientMapper, Patient> impl
             patient.setBoundUserId(null);
             updateById(patient);
         }
+    }
+
+    @Override
+    public byte[] buildImportTemplate(Long wardId) {
+        // 决定示例行中预填的病区名称与空床号，方便用户对照填写
+        Ward sampleWard = null;
+        if (wardId != null && ScopeContext.canAccessWard(wardId)) {
+            sampleWard = wardMapper.selectById(wardId);
+        }
+        if (sampleWard == null) {
+            List<Ward> wards = wardMapper.selectList(new LambdaQueryWrapper<Ward>()
+                    .orderByAsc(Ward::getSortOrder)
+                    .orderByAsc(Ward::getId));
+            for (Ward w : wards) {
+                if (ScopeContext.canAccessWard(w.getId())) {
+                    sampleWard = w;
+                    break;
+                }
+            }
+        }
+
+        String sampleWardName = sampleWard != null ? sampleWard.getWardName() : "示例病区(请填系统内病区全称)";
+        String sampleBedNo = "01床";
+        if (sampleWard != null) {
+            List<Bed> emptyBeds = bedMapper.selectList(new LambdaQueryWrapper<Bed>()
+                    .eq(Bed::getWardId, sampleWard.getId())
+                    .eq(Bed::getStatus, 0)
+                    .orderByAsc(Bed::getSortOrder)
+                    .orderByAsc(Bed::getBedNo));
+            if (!emptyBeds.isEmpty()) {
+                sampleBedNo = emptyBeds.get(0).getBedNo();
+            }
+        }
+
+        SimpleExcelExporter exporter = new SimpleExcelExporter("病患批量导入模板");
+
+        // 第 1 行：标准表头（带 * 号为必填项）
+        exporter.addRow(Arrays.asList(
+                "住院号*",
+                "病患姓名*",
+                "所属病区*",
+                "床位号*",
+                "性别",
+                "年龄",
+                "群体类别",
+                "入院方式",
+                "护理级别",
+                "测出入量医嘱",
+                "留置管路",
+                "入院日期*",
+                "临床诊断"
+        ), SimpleExcelExporter.STYLE_HEADER);
+
+        // 第 2 行：填写说明（导入时自动跳过）
+        exporter.addRow(Arrays.asList(
+                "必填，不可重复，如 ZY202611003",
+                "必填，如 张三",
+                "必填，填病区全称（若弹窗选了默认病区可留空）",
+                "必填，填该病区空床位号，如 " + sampleBedNo,
+                "男 / 女（默认男）",
+                "0~120 整数（默认50）",
+                "成人 / 婴儿（默认成人）",
+                "平诊 / 急诊（默认平诊）",
+                "特级护理 / 一级护理 / 二级护理 / 三级护理（默认二级护理）",
+                "开启监测 / 不测（默认开启监测）",
+                "选填，多个用顿号或逗号分隔（如：留置导尿管、胃肠减压管、引流管(胸/腹腔)、PICC置管、中心静脉导管、输液港、鼻胆管、腹腔引流管、其他管道，亦支持常见简称或自定义管路名）",
+                "格式 YYYY-MM-DD（留空默认今日）",
+                "选填，临床主要诊断"
+        ), SimpleExcelExporter.STYLE_MUTED);
+
+        // 第 3 行：示例数据（住院号带「示例」字样，导入时自动跳过）
+        exporter.addRow(Arrays.asList(
+                "ZY202611001(示例)",
+                "张三(示例)",
+                sampleWardName,
+                sampleBedNo,
+                "男",
+                "56",
+                "成人",
+                "平诊",
+                "二级护理",
+                "开启监测",
+                "留置导尿管、PICC置管",
+                LocalDate.now().toString(),
+                "胆囊结石伴急性胆囊炎"
+        ), SimpleExcelExporter.STYLE_DATA);
+
+        try {
+            return exporter.exportToBytes();
+        } catch (IOException e) {
+            throw new BusinessException("生成导入模板失败：" + e.getMessage());
+        }
+    }
+
+    @Override
+    public PatientImportResultVO importPatients(MultipartFile file, Long defaultWardId) {
+        String currentRole = UserContext.getRole();
+        if (!"NURSE".equals(currentRole) && !"HEAD_NURSE".equals(currentRole)
+                && !"SUPER_ADMIN".equals(currentRole) && !"HOSPITAL_ADMIN".equals(currentRole)) {
+            throw new BusinessException(403, "无批量导入病患档案权限");
+        }
+        if (file == null || file.isEmpty()) {
+            throw new BusinessException("请先选择需要上传的 Excel 或 CSV 文件");
+        }
+        if (file.getSize() > 5L * 1024 * 1024) {
+            throw new BusinessException("上传文件不能超过 5MB");
+        }
+
+        List<SimpleExcelReader.SheetRow> rows;
+        try {
+            rows = SimpleExcelReader.read(file.getInputStream(), file.getOriginalFilename());
+        } catch (IllegalArgumentException e) {
+            throw new BusinessException(e.getMessage());
+        } catch (IOException e) {
+            throw new BusinessException("读取导入文件失败：" + e.getMessage());
+        }
+
+        if (rows.isEmpty()) {
+            throw new BusinessException("导入文件为空，请使用模板填写病患信息后上传");
+        }
+
+        // 查找表头行（默认第一行，兼容前面有空行）
+        int headerIdx = -1;
+        Map<String, Integer> colMap = new HashMap<>();
+        for (int i = 0; i < Math.min(rows.size(), 5); i++) {
+            Map<String, Integer> candidate = parseImportHeader(rows.get(i));
+            if (candidate.containsKey("hospitalNo") || candidate.containsKey("patientName")) {
+                headerIdx = i;
+                colMap = candidate;
+                break;
+            }
+        }
+        if (headerIdx < 0) {
+            throw new BusinessException("未识别到有效的表头列，请下载最新的病患导入模板并按模板格式填写");
+        }
+        if (!colMap.containsKey("hospitalNo") || !colMap.containsKey("patientName") || !colMap.containsKey("bedNo")) {
+            throw new BusinessException("模板缺少必要列（住院号、病患姓名、床位号），请重新下载标准导入模板");
+        }
+        if (!colMap.containsKey("wardName") && defaultWardId == null) {
+            throw new BusinessException("模板缺少「所属病区」列，请在模板中保留该列或在弹窗中选择默认病区");
+        }
+
+        // 预加载病区、床位、已有住院号与字典
+        List<Ward> allWards = wardMapper.selectList(null);
+        Map<Long, Ward> wardById = new HashMap<>();
+        Map<String, Ward> wardByName = new HashMap<>();
+        for (Ward w : allWards) {
+            wardById.put(w.getId(), w);
+            if (w.getWardName() != null) {
+                wardByName.put(w.getWardName().trim().toLowerCase(Locale.ROOT), w);
+            }
+        }
+
+        Ward defaultWard = null;
+        if (defaultWardId != null) {
+            defaultWard = wardById.get(defaultWardId);
+            if (defaultWard == null) {
+                throw new BusinessException("所选默认病区不存在");
+            }
+            if (!ScopeContext.canAccessWard(defaultWard.getId())) {
+                throw new BusinessException(403, "无权向所选默认病区导入病患");
+            }
+        }
+
+        List<Bed> allBeds = bedMapper.selectList(null);
+        Map<Long, List<Bed>> bedsByWard = new HashMap<>();
+        for (Bed b : allBeds) {
+            bedsByWard.computeIfAbsent(b.getWardId(), k -> new ArrayList<>()).add(b);
+        }
+
+        Set<String> existingHospitalNos = list(new LambdaQueryWrapper<Patient>()
+                .select(Patient::getHospitalNo))
+                .stream()
+                .map(Patient::getHospitalNo)
+                .filter(Objects::nonNull)
+                .map(s -> s.trim().toLowerCase(Locale.ROOT))
+                .collect(Collectors.toSet());
+
+        // 构建字典反查表（支持中文标签和编码双向匹配）
+        Long hospitalId = TenantContext.getHospitalId();
+        Map<String, List<DictItemVO>> dictBatch = dictService.batchItems(
+                hospitalId,
+                Arrays.asList("patient_type", "admission_type", "nursing_level", "drainage_tube")
+        );
+        Map<String, String> patientTypeLookup = buildDictLookup("patient_type", dictBatch);
+        Map<String, String> admissionTypeLookup = buildDictLookup("admission_type", dictBatch);
+        Map<String, String> nursingLevelLookup = buildDictLookup("nursing_level", dictBatch);
+        Map<String, String> drainageTubeLookup = buildDictLookup("drainage_tube", dictBatch);
+
+        Set<Long> occupiedBedIdsInBatch = new HashSet<>();
+        PatientImportResultVO result = new PatientImportResultVO();
+
+        for (int i = headerIdx + 1; i < rows.size(); i++) {
+            SimpleExcelReader.SheetRow row = rows.get(i);
+            if (row.isBlank()) {
+                continue;
+            }
+
+            String hospitalNo = getColVal(row, colMap, "hospitalNo");
+            String patientName = getColVal(row, colMap, "patientName");
+
+            // 自动跳过模板自带的「填写说明」行与「示例」行
+            if (isInstructionOrSampleRow(hospitalNo, patientName)) {
+                result.setSkippedCount(result.getSkippedCount() + 1);
+                continue;
+            }
+
+            result.setTotalCount(result.getTotalCount() + 1);
+            List<String> rowErrors = new ArrayList<>();
+
+            // 1. 住院号
+            if (hospitalNo.isEmpty()) {
+                rowErrors.add("住院号不能为空");
+            } else if (existingHospitalNos.contains(hospitalNo.toLowerCase(Locale.ROOT))) {
+                rowErrors.add("住院号【" + hospitalNo + "】已存在或文件内重复");
+            }
+
+            // 2. 病患姓名
+            if (patientName.isEmpty()) {
+                rowErrors.add("病患姓名不能为空");
+            }
+
+            // 3. 所属病区
+            String wardNameText = getColVal(row, colMap, "wardName");
+            Ward targetWard = null;
+            if (!wardNameText.isEmpty()) {
+                targetWard = wardByName.get(wardNameText.toLowerCase(Locale.ROOT));
+                if (targetWard == null) {
+                    rowErrors.add("所属病区【" + wardNameText + "】不存在");
+                }
+            } else if (defaultWard != null) {
+                targetWard = defaultWard;
+            } else {
+                rowErrors.add("所属病区不能为空");
+            }
+            if (targetWard != null && !ScopeContext.canAccessWard(targetWard.getId())) {
+                rowErrors.add("无权向病区【" + targetWard.getWardName() + "】导入病患");
+                targetWard = null;
+            }
+
+            // 4. 床位号
+            String bedNoText = getColVal(row, colMap, "bedNo");
+            Bed targetBed = null;
+            if (bedNoText.isEmpty()) {
+                rowErrors.add("床位号不能为空");
+            } else if (targetWard != null) {
+                targetBed = resolveBedInWard(bedsByWard.get(targetWard.getId()), bedNoText);
+                if (targetBed == null) {
+                    rowErrors.add("病区【" + targetWard.getWardName() + "】下未找到床位【" + bedNoText + "】");
+                } else if ((targetBed.getStatus() != null && targetBed.getStatus() == 1)
+                        || occupiedBedIdsInBatch.contains(targetBed.getId())) {
+                    rowErrors.add("床位【" + targetBed.getBedNo() + "】已被占用或与同批次其他行冲突");
+                    targetBed = null;
+                }
+            }
+
+            // 5. 性别（默认男=1）
+            String genderText = getColVal(row, colMap, "gender");
+            Integer gender = parseGender(genderText);
+            if (gender == null) {
+                rowErrors.add("性别【" + genderText + "】格式无效，请填「男」或「女」");
+            }
+
+            // 6. 年龄（默认50）
+            String ageText = getColVal(row, colMap, "age");
+            Integer age = parseAge(ageText);
+            if (age == null) {
+                rowErrors.add("年龄【" + ageText + "】格式无效，请填 0~120 的整数");
+            }
+
+            // 7. 群体类别（默认 ADULT）
+            String patientTypeText = getColVal(row, colMap, "patientType");
+            String patientType = resolveDictValue(patientTypeText, patientTypeLookup, "ADULT");
+            if (patientType == null) {
+                rowErrors.add("群体类别【" + patientTypeText + "】无效");
+            }
+
+            // 8. 入院方式（默认 ROUTINE）
+            String admissionTypeText = getColVal(row, colMap, "admissionType");
+            String admissionType = resolveDictValue(admissionTypeText, admissionTypeLookup, "ROUTINE");
+            if (admissionType == null) {
+                rowErrors.add("入院方式【" + admissionTypeText + "】无效");
+            }
+
+            // 9. 护理级别（默认 LEVEL_2）
+            String nursingLevelText = getColVal(row, colMap, "nursingLevel");
+            String nursingLevel = resolveDictValue(nursingLevelText, nursingLevelLookup, "LEVEL_2");
+            if (nursingLevel == null) {
+                rowErrors.add("护理级别【" + nursingLevelText + "】无效");
+            }
+
+            // 10. 测出入量医嘱（默认 1）
+            String needIoText = getColVal(row, colMap, "needIoRecord");
+            Integer needIoRecord = parseNeedIoRecord(needIoText);
+            if (needIoRecord == null) {
+                rowErrors.add("测出入量医嘱【" + needIoText + "】无效，请填「开启监测」或「不测」");
+            }
+
+            // 11. 留置管路（选填，支持多选分隔；优先匹配字典与常见临床简称，未收录的自定义管路原样保留不阻断导入）
+            String tubesText = getColVal(row, colMap, "drainageTubes");
+            String drainageTubes = "";
+            if (!tubesText.isEmpty() && !"无".equals(tubesText) && !"-".equals(tubesText)) {
+                String[] parts = tubesText.split("[、,，;；/]+");
+                List<String> resolvedTubes = new ArrayList<>();
+                for (String part : parts) {
+                    String token = part.trim();
+                    if (token.isEmpty() || "无".equals(token)) continue;
+                    String code = resolveDrainageTube(token, drainageTubeLookup);
+                    if (!resolvedTubes.contains(code)) {
+                        resolvedTubes.add(code);
+                    }
+                }
+                drainageTubes = String.join(",", resolvedTubes);
+            }
+
+            // 12. 入院日期（留空默认今日）
+            String admissionDateText = getColVal(row, colMap, "admissionDate");
+            LocalDate admissionDate = parseAdmissionDate(admissionDateText);
+            if (admissionDate == null) {
+                rowErrors.add("入院日期【" + admissionDateText + "】格式无效，请使用 YYYY-MM-DD");
+            }
+
+            // 13. 临床诊断（选填）
+            String diagnosis = getColVal(row, colMap, "diagnosis");
+
+            if (!rowErrors.isEmpty()) {
+                result.addError(row.getRowNum(), hospitalNo, patientName, String.join("；", rowErrors));
+                continue;
+            }
+
+            try {
+                Patient patient = new Patient();
+                patient.setHospitalId(targetWard.getHospitalId() != null ? targetWard.getHospitalId() : hospitalId);
+                patient.setWardId(targetWard.getId());
+                patient.setBedId(targetBed.getId());
+                patient.setBedNo(targetBed.getBedNo());
+                patient.setHospitalNo(hospitalNo);
+                patient.setPatientName(patientName);
+                patient.setGender(gender);
+                patient.setAge(age);
+                patient.setWeight(65.0);
+                patient.setPatientType(patientType);
+                patient.setAdmissionType(admissionType);
+                patient.setNursingLevel(nursingLevel);
+                patient.setNeedIoRecord(needIoRecord);
+                patient.setDrainageTubes(drainageTubes);
+                patient.setAdmissionDate(admissionDate);
+                patient.setDiagnosis(diagnosis);
+                patient.setStatus(1);
+                save(patient);
+
+                targetBed.setStatus(1);
+                bedMapper.updateById(targetBed);
+
+                existingHospitalNos.add(hospitalNo.toLowerCase(Locale.ROOT));
+                occupiedBedIdsInBatch.add(targetBed.getId());
+                result.setSuccessCount(result.getSuccessCount() + 1);
+            } catch (Exception e) {
+                result.addError(row.getRowNum(), hospitalNo, patientName, "写入数据库失败：" + e.getMessage());
+            }
+        }
+
+        return result;
+    }
+
+    private Map<String, Integer> parseImportHeader(SimpleExcelReader.SheetRow row) {
+        Map<String, Integer> map = new HashMap<>();
+        List<String> cells = row.getCells();
+        for (int i = 0; i < cells.size(); i++) {
+            String raw = cells.get(i);
+            if (raw == null) continue;
+            String key = raw.replace("*", "")
+                    .replace("＊", "")
+                    .replaceAll("\\s+", "")
+                    .replaceAll("[（(].*?[）)]", "")
+                    .trim();
+            if (key.isEmpty()) continue;
+
+            if (key.equals("住院号") || key.equals("病案号")) {
+                map.putIfAbsent("hospitalNo", i);
+            } else if (key.equals("病患姓名") || key.equals("患者姓名") || key.equals("姓名")) {
+                map.putIfAbsent("patientName", i);
+            } else if (key.equals("所属病区") || key.equals("病区") || key.equals("所属病房") || key.equals("病房")) {
+                map.putIfAbsent("wardName", i);
+            } else if (key.equals("床位号") || key.equals("所在床位") || key.equals("床位")) {
+                map.putIfAbsent("bedNo", i);
+            } else if (key.equals("性别")) {
+                map.putIfAbsent("gender", i);
+            } else if (key.equals("年龄")) {
+                map.putIfAbsent("age", i);
+            } else if (key.equals("群体类别") || key.equals("人群类别") || key.equals("患者类别")) {
+                map.putIfAbsent("patientType", i);
+            } else if (key.equals("入院方式") || key.equals("入院途径")) {
+                map.putIfAbsent("admissionType", i);
+            } else if (key.equals("护理级别") || key.equals("护理等级")) {
+                map.putIfAbsent("nursingLevel", i);
+            } else if (key.equals("测出入量医嘱") || key.equals("测出入量") || key.equals("出入量监测")) {
+                map.putIfAbsent("needIoRecord", i);
+            } else if (key.equals("留置管路") || key.equals("留置管道")) {
+                map.putIfAbsent("drainageTubes", i);
+            } else if (key.equals("入院日期") || key.equals("入院时间")) {
+                map.putIfAbsent("admissionDate", i);
+            } else if (key.equals("临床诊断") || key.equals("临床主要诊断") || key.equals("主要诊断") || key.equals("诊断")) {
+                map.putIfAbsent("diagnosis", i);
+            }
+        }
+        return map;
+    }
+
+    private String getColVal(SimpleExcelReader.SheetRow row, Map<String, Integer> colMap, String key) {
+        Integer idx = colMap.get(key);
+        return idx == null ? "" : row.getCell(idx);
+    }
+
+    private boolean isInstructionOrSampleRow(String hospitalNo, String patientName) {
+        if (hospitalNo.startsWith("必填") || hospitalNo.startsWith("填写说明")) {
+            return true;
+        }
+        return hospitalNo.contains("(示例)") || hospitalNo.contains("（示例）")
+                || patientName.contains("(示例)") || patientName.contains("（示例）");
+    }
+
+    private Bed resolveBedInWard(List<Bed> beds, String bedNoText) {
+        if (beds == null || beds.isEmpty() || bedNoText == null || bedNoText.trim().isEmpty()) {
+            return null;
+        }
+        String normalized = bedNoText.trim().replaceAll("\\s+", "").toLowerCase(Locale.ROOT);
+        // 1. 精确匹配 bedNo
+        for (Bed b : beds) {
+            if (b.getBedNo() != null
+                    && b.getBedNo().trim().replaceAll("\\s+", "").toLowerCase(Locale.ROOT).equals(normalized)) {
+                return b;
+            }
+        }
+        // 2. 匹配 roomNo-bedNo（兼容下拉框展示格式 "01号房间 - 01床"）
+        for (Bed b : beds) {
+            if (b.getRoomNo() != null && !b.getRoomNo().trim().isEmpty() && b.getBedNo() != null) {
+                String combined = (b.getRoomNo().trim() + "-" + b.getBedNo().trim())
+                        .replaceAll("\\s+", "").toLowerCase(Locale.ROOT);
+                if (combined.equals(normalized)) {
+                    return b;
+                }
+            }
+        }
+        // 3. 兼容省略「床」字（如输入 "01" 匹配 "01床"），仅在唯一匹配时生效
+        String stripped = normalized.endsWith("床") ? normalized.substring(0, normalized.length() - 1) : normalized;
+        List<Bed> fuzzyMatches = new ArrayList<>();
+        for (Bed b : beds) {
+            if (b.getBedNo() == null) continue;
+            String bn = b.getBedNo().trim().replaceAll("\\s+", "").toLowerCase(Locale.ROOT);
+            String bnStripped = bn.endsWith("床") ? bn.substring(0, bn.length() - 1) : bn;
+            if (bnStripped.equals(stripped)) {
+                fuzzyMatches.add(b);
+            }
+        }
+        return fuzzyMatches.size() == 1 ? fuzzyMatches.get(0) : null;
+    }
+
+    private Map<String, String> buildDictLookup(String dictCode, Map<String, List<DictItemVO>> dictBatch) {
+        Map<String, String> lookup = new HashMap<>();
+        // 先放内置字典作为兜底
+        DictDefaults.TypeDef def = DictDefaults.map().get(dictCode);
+        if (def != null) {
+            for (DictDefaults.Item item : def.items) {
+                lookup.put(item.value.trim().toLowerCase(Locale.ROOT), item.value);
+                lookup.put(item.label.trim().toLowerCase(Locale.ROOT), item.value);
+            }
+        }
+        // 再用数据库中的启用字典覆盖/补充
+        List<DictItemVO> items = dictBatch != null ? dictBatch.get(dictCode) : null;
+        if (items != null) {
+            for (DictItemVO item : items) {
+                if (item.getValue() != null) {
+                    lookup.put(item.getValue().trim().toLowerCase(Locale.ROOT), item.getValue());
+                    if (item.getLabel() != null) {
+                        lookup.put(item.getLabel().trim().toLowerCase(Locale.ROOT), item.getValue());
+                    }
+                }
+            }
+        }
+        return lookup;
+    }
+
+    private String resolveDictValue(String text, Map<String, String> lookup, String defaultValue) {
+        if (text == null || text.trim().isEmpty()) {
+            return defaultValue;
+        }
+        return lookup.get(text.trim().toLowerCase(Locale.ROOT));
+    }
+
+    /**
+     * 解析留置管路：优先命中系统字典，其次匹配临床常用简称/别名，
+     * 其余未收录的自定义管路（如鼻肠管、T管引流）原样保留，前端列表可直接展示中文名称。
+     */
+    private String resolveDrainageTube(String token, Map<String, String> drainageTubeLookup) {
+        String lower = token.trim().toLowerCase(Locale.ROOT);
+        String exact = drainageTubeLookup.get(lower);
+        if (exact != null) {
+            return exact;
+        }
+        // 常见临床别名归类
+        if ("导尿管".equals(lower) || "尿管".equals(lower) || "留置尿管".equals(lower) || "导尿".equals(lower)) {
+            return "CATHER";
+        }
+        if ("胃管".equals(lower) || "鼻胃管".equals(lower) || "胃肠减压".equals(lower)) {
+            return "GASTRIC";
+        }
+        if ("深静脉置管".equals(lower) || "深静脉导管".equals(lower) || "中心静脉置管".equals(lower)
+                || "深静脉".equals(lower) || "颈内静脉置管".equals(lower) || "锁骨下静脉置管".equals(lower)) {
+            return "CVC";
+        }
+        if ("picc管".equals(lower) || "经外周中心静脉导管".equals(lower)) {
+            return "PICC";
+        }
+        if ("引流管".equals(lower) || "胸腔引流管".equals(lower) || "胸管".equals(lower) || "胸腔闭式引流管".equals(lower)) {
+            return "DRAINAGE";
+        }
+        if ("腹腔引流".equals(lower) || "腹腔管".equals(lower)) {
+            return "ABDOM_DRAIN";
+        }
+        // 未收录的临床自定义管路（如 鼻肠管、T管引流、PTCD 等）直接保留原名，避免阻断导入
+        return token.trim();
+    }
+
+    private Integer parseGender(String text) {
+        if (text == null || text.trim().isEmpty()) {
+            return 1;
+        }
+        String t = text.trim().toLowerCase(Locale.ROOT);
+        if ("男".equals(t) || "1".equals(t) || "m".equals(t) || "male".equals(t)) {
+            return 1;
+        }
+        if ("女".equals(t) || "2".equals(t) || "f".equals(t) || "female".equals(t)) {
+            return 2;
+        }
+        return null;
+    }
+
+    private Integer parseAge(String text) {
+        if (text == null || text.trim().isEmpty()) {
+            return 50;
+        }
+        String cleaned = text.trim().replace("岁", "").trim();
+        try {
+            int val = Integer.parseInt(cleaned);
+            return (val >= 0 && val <= 120) ? val : null;
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
+    private Integer parseNeedIoRecord(String text) {
+        if (text == null || text.trim().isEmpty()) {
+            return 1;
+        }
+        String t = text.trim().toLowerCase(Locale.ROOT);
+        if ("开启监测".equals(t) || "监测中".equals(t) || "监测".equals(t) || "开启".equals(t)
+                || "是".equals(t) || "1".equals(t) || "true".equals(t)) {
+            return 1;
+        }
+        if ("不测".equals(t) || "关闭".equals(t) || "否".equals(t) || "0".equals(t) || "false".equals(t)) {
+            return 0;
+        }
+        return null;
+    }
+
+    private LocalDate parseAdmissionDate(String text) {
+        if (text == null || text.trim().isEmpty()) {
+            return LocalDate.now();
+        }
+        String t = text.trim();
+        // 兼容带时分秒的日期字符串，截取前段日期
+        if (t.contains(" ")) {
+            t = t.split("\\s+")[0];
+        }
+        if (t.contains("T")) {
+            t = t.split("T")[0];
+        }
+        // 兼容中文日期 2026年11月30日
+        t = t.replace("年", "-").replace("月", "-").replace("日", "");
+
+        String[] patterns = {"yyyy-MM-dd", "yyyy-M-d", "yyyy/MM/dd", "yyyy/M/d", "yyyy.MM.dd", "yyyy.M.d", "yyyyMMdd"};
+        for (String p : patterns) {
+            try {
+                return LocalDate.parse(t, DateTimeFormatter.ofPattern(p));
+            } catch (DateTimeParseException ignored) {
+            }
+        }
+        // 兜底尝试 Excel 日期序列号
+        String fromSerial = SimpleExcelReader.tryExcelSerialToDate(t);
+        if (fromSerial != null) {
+            try {
+                return LocalDate.parse(fromSerial);
+            } catch (DateTimeParseException ignored) {
+            }
+        }
+        return null;
     }
 
     private Patient getMyBoundPatientEntity() {

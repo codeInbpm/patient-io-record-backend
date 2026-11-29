@@ -5,7 +5,9 @@ import com.patient.io.dto.NurseAssignDTO;
 import com.patient.io.dto.PatientCreateDTO;
 import com.patient.io.dto.PatientUpdateDTO;
 import com.patient.io.entity.Patient;
+import com.patient.io.vo.PatientImportResultVO;
 import com.patient.io.vo.PatientVO;
+import org.springframework.web.multipart.MultipartFile;
 
 import java.util.List;
 
@@ -19,4 +21,6 @@ public interface PatientService extends IService<Patient> {
     PatientVO getMyBoundPatient();
     void dischargePatient(Long patientId);
     void unbindPatientWechat(Long patientId);
+    byte[] buildImportTemplate(Long wardId);
+    PatientImportResultVO importPatients(MultipartFile file, Long defaultWardId);
 }

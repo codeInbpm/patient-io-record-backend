@@ -4,11 +4,17 @@ import com.patient.io.common.Result;
 import com.patient.io.dto.NurseAssignDTO;
 import com.patient.io.dto.PatientCreateDTO;
 import com.patient.io.service.PatientService;
+import com.patient.io.vo.PatientImportResultVO;
 import com.patient.io.vo.PatientVO;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.validation.annotation.Validated;
 import org.springframework.web.bind.annotation.*;
+import org.springframework.web.multipart.MultipartFile;
 
+import javax.servlet.http.HttpServletResponse;
+import java.io.IOException;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 
 @RestController
@@ -82,5 +88,32 @@ public class PatientController {
     public Result<Void> unbindWechat(@PathVariable Long id) {
         patientService.unbindPatientWechat(id);
         return Result.success();
+    }
+
+    /**
+     * 下载病患批量导入 Excel 模板 (.xlsx)
+     */
+    @GetMapping("/import-template")
+    public void downloadImportTemplate(
+            @RequestParam(required = false) Long wardId,
+            HttpServletResponse response) throws IOException {
+        byte[] bytes = patientService.buildImportTemplate(wardId);
+        String filename = URLEncoder.encode("病患批量导入模板.xlsx", StandardCharsets.UTF_8.name())
+                .replaceAll("\\+", "%20");
+        response.setContentType("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+        response.setHeader("Content-Disposition", "attachment; filename*=UTF-8''" + filename);
+        response.setContentLength(bytes.length);
+        response.getOutputStream().write(bytes);
+        response.getOutputStream().flush();
+    }
+
+    /**
+     * 通过 Excel/CSV 模板批量导入病患档案
+     */
+    @PostMapping("/import")
+    public Result<PatientImportResultVO> importPatients(
+            @RequestParam("file") MultipartFile file,
+            @RequestParam(required = false) Long defaultWardId) {
+        return Result.success(patientService.importPatients(file, defaultWardId));
     }
 }
