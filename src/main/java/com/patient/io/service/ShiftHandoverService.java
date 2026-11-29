@@ -159,7 +159,8 @@ public class ShiftHandoverService {
 
     /** 护士只能看/签本人所属病区的交班；护士长与管理员不受限 */
     private void assertWardVisible(ShiftHandoverVO vo) {
-        if (!"NURSE".equals(UserContext.getRole())) {
+        String role = UserContext.getRole();
+        if ("HEAD_NURSE".equals(role) || "SUPER_ADMIN".equals(role) || "HOSPITAL_ADMIN".equals(role)) {
             return;
         }
         Long userId = UserContext.getUserId();
@@ -293,10 +294,34 @@ public class ShiftHandoverService {
     }
 
     private static String normalizeShiftType(String type) {
-        if ("DAY".equalsIgnoreCase(type)) {
-            return "DAY";
+        if (type == null || type.trim().isEmpty()) {
+            return "NIGHT";
         }
-        return "NIGHT";
+        String u = type.trim().toUpperCase();
+        switch (u) {
+            case "DAY_7":
+            case "NIGHT":
+            case "DAY":
+            case "SPLIT":
+            case "MORNING":
+            case "ELEVEN_7":
+                return u;
+            default:
+                return "NIGHT";
+        }
+    }
+
+    private static String shiftTypeLabel(String type) {
+        if (type == null) return "夜班";
+        switch (type.toUpperCase()) {
+            case "DAY_7":    return "日七班 (07:30-19:30)";
+            case "NIGHT":    return "夜班 (19:30-次日07:30)";
+            case "DAY":      return "日班 (07:30-11:30 / 13:30-17:00)";
+            case "SPLIT":    return "两头班 (16:30-22:30 / 次日05:30-07:30)";
+            case "MORNING":  return "早班 (07:30-15:30)";
+            case "ELEVEN_7": return "十一七 (11:30-19:30)";
+            default:         return type;
+        }
     }
 
     private static LocalDate parseDate(String date) {
@@ -342,7 +367,7 @@ public class ShiftHandoverService {
         Date shiftDate = rs.getDate("shift_date");
         vo.setShiftDate(shiftDate == null ? null : shiftDate.toLocalDate());
         vo.setShiftType(rs.getString("shift_type"));
-        vo.setShiftTypeLabel("DAY".equals(vo.getShiftType()) ? "白班" : "夜班");
+        vo.setShiftTypeLabel(shiftTypeLabel(vo.getShiftType()));
 
         vo.setStatus(rs.getString("status"));
         vo.setStatusLabel(statusLabel(vo.getStatus()));

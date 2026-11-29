@@ -139,14 +139,40 @@ public class P0SchemaInitializer implements ApplicationRunner {
                     "KEY `idx_hospital_time` (`hospital_id`,`create_time`)" +
                     ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='告警处置流水（只追加）'";
 
+    /** 补液巡视打卡表（F13） */
+    private static final String INFUSION_PATROL_DDL =
+            "CREATE TABLE IF NOT EXISTS `infusion_patrol` (" +
+                    "`id` bigint NOT NULL AUTO_INCREMENT," +
+                    "`hospital_id` bigint NOT NULL DEFAULT '1'," +
+                    "`ward_id` bigint DEFAULT NULL," +
+                    "`infusion_id` bigint NOT NULL," +
+                    "`patient_id` bigint DEFAULT NULL," +
+                    "`bed_no` varchar(32) DEFAULT NULL," +
+                    "`patient_name` varchar(64) DEFAULT NULL," +
+                    "`drip_rate` int DEFAULT NULL COMMENT '当前滴速(滴/分)'," +
+                    "`remaining_ml` int DEFAULT NULL COMMENT '估算剩余量(ml)'," +
+                    "`status` varchar(16) NOT NULL DEFAULT 'NORMAL' COMMENT 'NORMAL/ABNORMAL'," +
+                    "`abnormal_reason` varchar(255) DEFAULT NULL," +
+                    "`remark` varchar(500) DEFAULT NULL," +
+                    "`nurse_id` bigint DEFAULT NULL," +
+                    "`nurse_name` varchar(64) DEFAULT NULL," +
+                    "`patrol_time` datetime NOT NULL," +
+                    "`create_time` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP," +
+                    "PRIMARY KEY (`id`)," +
+                    "KEY `idx_infusion_time` (`infusion_id`,`patrol_time`)," +
+                    "KEY `idx_ward_time` (`ward_id`,`patrol_time`)" +
+                    ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='补液巡视打卡记录'";
+
     @Override
     public void run(ApplicationArguments args) {
         try {
             ensureTable("shift_handover", SHIFT_HANDOVER_DDL);
             ensureTable("alert_ack", ALERT_ACK_DDL);
             ensureTable("alert_action_log", ALERT_ACTION_LOG_DDL);
+            ensureTable("infusion_patrol", INFUSION_PATROL_DDL);
             ensureFeedbackColumns();
             ensureAlertColumns();
+            ensureSpecialHandoverColumns();
             log.info("P0 表结构自检完成");
         } catch (Exception e) {
             log.warn("P0 表结构自检未完成（可能是数据库账号缺少 DDL 权限），请手工执行 db/migration_p0.sql：{}", e.getMessage());
@@ -215,6 +241,20 @@ public class P0SchemaInitializer implements ApplicationRunner {
             } catch (Exception e) {
                 log.debug("历史告警关闭方式回填跳过: {}", e.getMessage());
             }
+        }
+    }
+
+    private void ensureSpecialHandoverColumns() {
+        List<String> existing = jdbcTemplate.queryForList(
+                "SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'shift_handover_special'",
+                String.class);
+        if (existing.isEmpty()) {
+            log.warn("shift_handover_special 表不存在，跳过特殊交接班签名字段补齐");
+            return;
+        }
+        if (!existing.contains("successor_signature_url")) {
+            jdbcTemplate.execute("ALTER TABLE `shift_handover_special` ADD COLUMN `successor_signature_url` varchar(500) DEFAULT NULL COMMENT '接班护士手写电子签名图片地址'");
+            log.info("已为 shift_handover_special 补齐列 successor_signature_url");
         }
     }
 

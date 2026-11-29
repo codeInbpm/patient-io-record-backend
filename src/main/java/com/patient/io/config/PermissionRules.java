@@ -25,6 +25,8 @@ public final class PermissionRules {
             {"/v1/admin/dict", "dict:view", "dict:manage"},
             {"/v1/admin/feedback", "feedback:view", "feedback:handle"},
             {"/v1/admin/handover", "handover:view", "handover:submit"},
+            {"/v1/admin/bed-handover", "handover:view", "handover:submit"},
+            {"/v1/admin/schedule", "assignment:view", "assignment:manage"},
             {"/v1/admin/alerts", "alert:view", "alert:ack"},
             {"/v1/admin/dashboard", "dashboard:view", "dashboard:view"},
             {"/v1/admin/patients", "patient:view", "patient:view"},
@@ -75,7 +77,7 @@ public final class PermissionRules {
             if (get) {
                 return "patient:view";
             }
-            return uri.endsWith("/create") ? "patient:create" : "patient:update";
+            return (uri.endsWith("/create") || uri.endsWith("/import")) ? "patient:create" : "patient:update";
         }
         if (uri.startsWith("/v1/nurses")) {
             if (uri.contains("/assign-beds") || uri.contains("/claim-my-beds")) {

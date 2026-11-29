@@ -20,6 +20,8 @@ public class NurseManageVO implements Serializable {
     private String jobNumber;
     private String realName;
     private String role;
+    private String nurseLevel;
+    private Integer workYears;
     private Long hospitalId;
     private String hospitalName;
     private Long deptId;

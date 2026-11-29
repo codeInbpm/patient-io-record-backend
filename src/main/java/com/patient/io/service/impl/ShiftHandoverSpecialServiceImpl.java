@@ -8,6 +8,7 @@ import com.alibaba.fastjson2.JSONObject;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.patient.io.common.BusinessException;
 import com.patient.io.common.UserContext;
+import com.patient.io.dto.HandoverReceiveDTO;
 import com.patient.io.dto.SpecialHandoverSaveDTO;
 import com.patient.io.entity.*;
 import com.patient.io.mapper.*;
@@ -274,10 +275,19 @@ public class ShiftHandoverSpecialServiceImpl implements ShiftHandoverSpecialServ
 
     @Override
     @Transactional(rollbackFor = Exception.class)
-    public void confirmHandover(Long id) {
+    public void confirmHandover(Long id, HandoverReceiveDTO dto) {
         ShiftHandoverSpecial record = handoverSpecialMapper.selectById(id);
         if (record == null) {
             throw new BusinessException("交接班记录不存在");
+        }
+        if (!"SUBMITTED".equals(record.getStatus())) {
+            throw new BusinessException("当前交接班表不是「已提交」状态，无法确认接班");
+        }
+        if (record.getSuccessorConfirmTime() != null) {
+            throw new BusinessException("该交接班表已完成接班签名确认，不可重复提交");
+        }
+        if (dto == null || StrUtil.isBlank(dto.getSignatureUrl())) {
+            throw new BusinessException("请先手写签名，再确认接班");
         }
         Long currentUserId = UserContext.getUserId();
         String nurseName = "接班护士";
@@ -294,8 +304,13 @@ public class ShiftHandoverSpecialServiceImpl implements ShiftHandoverSpecialServ
         }
         if (record.getSuccessorNurseId() == null && nurseId != null) {
             record.setSuccessorNurseId(nurseId);
+        }
+        if (StrUtil.isNotBlank(dto.getReceiverName())) {
+            record.setSuccessorNurseName(dto.getReceiverName().trim());
+        } else if (StrUtil.isBlank(record.getSuccessorNurseName())) {
             record.setSuccessorNurseName(nurseName);
         }
+        record.setSuccessorSignatureUrl(dto.getSignatureUrl().trim());
         record.setSuccessorConfirmTime(LocalDateTime.now());
         handoverSpecialMapper.updateById(record);
     }

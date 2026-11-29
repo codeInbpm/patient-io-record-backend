@@ -10,6 +10,7 @@ import com.patient.io.common.UserContext;
 import com.patient.io.dto.InfusionCreateDTO;
 import com.patient.io.dto.InfusionDrugDTO;
 import com.patient.io.dto.InfusionEndDTO;
+import com.patient.io.dto.InfusionPatrolDTO;
 import com.patient.io.entity.*;
 import com.patient.io.mapper.*;
 import com.patient.io.service.InfusionService;
@@ -38,7 +39,9 @@ public class InfusionServiceImpl implements InfusionService {
     private final PatientMapper patientMapper;
     private final NurseMapper nurseMapper;
     private final SysUserMapper sysUserMapper;
+    private final SysAdminUserMapper sysAdminUserMapper;
     private final DrugDictMapper drugDictMapper;
+    private final InfusionPatrolMapper infusionPatrolMapper;
 
     @Override
     @Transactional(rollbackFor = Exception.class)
@@ -331,6 +334,86 @@ public class InfusionServiceImpl implements InfusionService {
         return result;
     }
 
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public InfusionPatrol addPatrol(Long infusionId, InfusionPatrolDTO dto) {
+        InfusionRecord record = infusionRecordMapper.selectById(infusionId);
+        if (record == null) {
+            throw new BusinessException("补液记录不存在");
+        }
+        if (!"INFUSING".equals(record.getStatus())) {
+            throw new BusinessException("该补液已结束，无需巡视打卡");
+        }
+        if (dto == null) {
+            dto = new InfusionPatrolDTO();
+        }
+
+        Long currentUserId = UserContext.getUserId();
+        String userType = UserContext.getUserType();
+        Long nurseId = currentUserId;
+        String nurseName = "当班护士";
+        if (currentUserId != null) {
+            if ("ADMIN".equalsIgnoreCase(userType)) {
+                SysAdminUser admin = sysAdminUserMapper.selectById(currentUserId);
+                if (admin != null && StrUtil.isNotBlank(admin.getRealName())) {
+                    nurseName = admin.getRealName();
+                }
+            } else {
+                Nurse direct = nurseMapper.selectById(currentUserId);
+                if (direct != null) {
+                    nurseId = direct.getId();
+                    nurseName = direct.getRealName();
+                } else {
+                    SysUser user = sysUserMapper.selectById(currentUserId);
+                    if (user != null && user.getBindRefId() != null) {
+                        Nurse nurse = nurseMapper.selectById(user.getBindRefId());
+                        if (nurse != null) {
+                            nurseId = nurse.getId();
+                            nurseName = nurse.getRealName();
+                        }
+                    }
+                }
+            }
+        }
+
+        // 滴速超常规范围（<15 或 >100 滴/分）自动提醒标记异常
+        String status = StrUtil.isNotBlank(dto.getStatus()) ? dto.getStatus().trim().toUpperCase() : "NORMAL";
+        String abnormalReason = dto.getAbnormalReason() != null ? dto.getAbnormalReason().trim() : null;
+        if (dto.getDripRate() != null && (dto.getDripRate() < 15 || dto.getDripRate() > 100)) {
+            status = "ABNORMAL";
+            String autoTip = dto.getDripRate() < 15 ? "滴速偏慢(<15滴/分)" : "滴速偏快(>100滴/分)";
+            abnormalReason = StrUtil.isBlank(abnormalReason) ? autoTip
+                    : (abnormalReason.contains("滴速") ? abnormalReason : abnormalReason + "；" + autoTip);
+        }
+
+        InfusionPatrol patrol = new InfusionPatrol();
+        patrol.setHospitalId(record.getHospitalId() != null ? record.getHospitalId() : 1L);
+        patrol.setWardId(record.getWardId());
+        patrol.setInfusionId(record.getId());
+        patrol.setPatientId(record.getPatientId());
+        patrol.setBedNo(record.getBedNo());
+        patrol.setPatientName(record.getPatientName());
+        patrol.setDripRate(dto.getDripRate());
+        patrol.setRemainingMl(dto.getRemainingMl());
+        patrol.setStatus(status);
+        patrol.setAbnormalReason(abnormalReason);
+        patrol.setRemark(dto.getRemark() != null ? dto.getRemark().trim() : null);
+        patrol.setNurseId(nurseId);
+        patrol.setNurseName(nurseName);
+        patrol.setPatrolTime(LocalDateTime.now());
+        patrol.setCreateTime(LocalDateTime.now());
+        infusionPatrolMapper.insert(patrol);
+        return patrol;
+    }
+
+    @Override
+    public List<InfusionPatrol> listPatrols(Long infusionId) {
+        return infusionPatrolMapper.selectList(new LambdaQueryWrapper<InfusionPatrol>()
+                .eq(InfusionPatrol::getInfusionId, infusionId)
+                .orderByDesc(InfusionPatrol::getPatrolTime)
+                .orderByDesc(InfusionPatrol::getId));
+    }
+
     private List<InfusionVO> convertToVOList(List<InfusionRecord> records) {
         if (CollUtil.isEmpty(records)) {
             return Collections.emptyList();
@@ -346,6 +429,18 @@ public class InfusionServiceImpl implements InfusionService {
                         Collectors.mapping(InfusionImage::getFileUrl, Collectors.toList()))
         );
 
+        Map<Long, List<InfusionPatrol>> patrolMap = new HashMap<>();
+        try {
+            List<InfusionPatrol> patrols = infusionPatrolMapper.selectList(new LambdaQueryWrapper<InfusionPatrol>()
+                    .in(InfusionPatrol::getInfusionId, ids)
+                    .orderByDesc(InfusionPatrol::getPatrolTime));
+            for (InfusionPatrol p : patrols) {
+                patrolMap.computeIfAbsent(p.getInfusionId(), k -> new ArrayList<>()).add(p);
+            }
+        } catch (Exception e) {
+            log.debug("读取补液巡视记录跳过: {}", e.getMessage());
+        }
+
         LocalDateTime now = LocalDateTime.now();
 
         return records.stream().map(record -> {
@@ -353,6 +448,24 @@ public class InfusionServiceImpl implements InfusionService {
             BeanUtils.copyProperties(record, vo);
             vo.setImageUrls(imageMap.getOrDefault(record.getId(), Collections.emptyList()));
             vo.setDrugs(parseDrugJson(record.getDrugJson()));
+
+            List<InfusionPatrol> pList = patrolMap.getOrDefault(record.getId(), Collections.emptyList());
+            vo.setPatrolCount(pList.size());
+            if (!pList.isEmpty()) {
+                InfusionPatrol latest = pList.get(0);
+                vo.setLastPatrolTime(latest.getPatrolTime());
+                vo.setLastPatrolStatus(latest.getStatus());
+                long mins = latest.getPatrolTime() != null ? Duration.between(latest.getPatrolTime(), now).toMinutes() : 0L;
+                vo.setMinutesSinceLastPatrol(Math.max(0L, mins));
+            } else if ("INFUSING".equals(record.getStatus()) && record.getStartTime() != null) {
+                long mins = Duration.between(record.getStartTime(), now).toMinutes();
+                vo.setMinutesSinceLastPatrol(Math.max(0L, mins));
+            } else {
+                vo.setMinutesSinceLastPatrol(0L);
+            }
+            vo.setNeedPatrol("INFUSING".equals(record.getStatus())
+                    && vo.getMinutesSinceLastPatrol() != null
+                    && vo.getMinutesSinceLastPatrol() >= 60);
 
             if ("INFUSING".equals(record.getStatus())) {
                 LocalDateTime start = record.getStartTime();

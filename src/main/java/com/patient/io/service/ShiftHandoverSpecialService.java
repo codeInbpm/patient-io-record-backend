@@ -1,5 +1,6 @@
 package com.patient.io.service;
 
+import com.patient.io.dto.HandoverReceiveDTO;
 import com.patient.io.dto.SpecialHandoverSaveDTO;
 import com.patient.io.vo.SpecialHandoverVO;
 
@@ -24,9 +25,9 @@ public interface ShiftHandoverSpecialService {
     void signSpecialHandover(Long id);
 
     /**
-     * 接班护士确认接班
+     * 接班护士确认接班（需附手写电子签名）
      */
-    void confirmHandover(Long id);
+    void confirmHandover(Long id, HandoverReceiveDTO dto);
 
     /**
      * 查询历史交接班记录列表

@@ -7,7 +7,7 @@ import javax.validation.constraints.Pattern;
 @Data
 public class NurseBindDTO {
     @NotBlank(message = "工号不能为空")
-    @Pattern(regexp = "^\\d{6}$", message = "工号必须为6位纯数字")
+    @Pattern(regexp = "^[A-Za-z0-9_-]{2,20}$", message = "工号格式仅支持2-20位字母、数字、下划线或横杠")
     private String jobNumber;
 
     private Long hospitalId;

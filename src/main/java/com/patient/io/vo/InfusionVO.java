@@ -66,4 +66,12 @@ public class InfusionVO {
      * 滴注进度百分比 (0 - 100)
      */
     private Integer progressPercent;
+
+    /** F13 补液巡视汇总 */
+    private Integer patrolCount;
+    @JsonFormat(pattern = "yyyy-MM-dd HH:mm:ss")
+    private LocalDateTime lastPatrolTime;
+    private String lastPatrolStatus;
+    private Long minutesSinceLastPatrol;
+    private Boolean needPatrol;
 }

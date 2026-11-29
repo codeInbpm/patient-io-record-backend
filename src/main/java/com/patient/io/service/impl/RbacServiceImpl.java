@@ -885,6 +885,14 @@ public class RbacServiceImpl implements RbacService {
                         (effectiveTo == null ? "" : "；有效期至 " + dto.getEffectiveTo()));
     }
 
+    private String normalizeNurseRbacRole(String userType, String roleCode) {
+        String code = StrUtil.blankToDefault(roleCode, "NURSE");
+        if (TYPE_NURSE.equals(userType)) {
+            return "HEAD_NURSE".equals(code) ? "HEAD_NURSE" : "NURSE";
+        }
+        return code;
+    }
+
     @Override
     public void ensurePrimaryGrant(String userType, Long userId, String roleCode,
                                    Long hospitalId, Long deptId, Long wardId) {
@@ -897,7 +905,7 @@ public class RbacServiceImpl implements RbacService {
         if (exists != null && exists > 0) {
             return;
         }
-        String code = StrUtil.blankToDefault(roleCode, "NURSE");
+        String code = normalizeNurseRbacRole(userType, roleCode);
         SysRole role = roleMapper.selectOne(new LambdaQueryWrapper<SysRole>()
                 .eq(SysRole::getRoleCode, code).eq(SysRole::getHospitalId, 0L).last("limit 1"));
         if (role == null) {
@@ -915,6 +923,44 @@ public class RbacServiceImpl implements RbacService {
         userRoleMapper.insert(ur);
         evictUser(userType, userId);
         log.info("新账号自动授权：{}:{} -> {}", userType, userId, code);
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public void syncPrimaryRole(String userType, Long userId, String roleCode,
+                                Long hospitalId, Long deptId, Long wardId) {
+        if (userId == null) {
+            return;
+        }
+        String targetCode = normalizeNurseRbacRole(userType, roleCode);
+        SysRole targetRole = roleMapper.selectOne(new LambdaQueryWrapper<SysRole>()
+                .eq(SysRole::getRoleCode, targetCode).eq(SysRole::getHospitalId, 0L).last("limit 1"));
+        if (targetRole == null) {
+            return;
+        }
+        // 清理旧的 HEAD_NURSE / NURSE 冲突授权，保留其它附加角色
+        List<SysRole> baseRoles = roleMapper.selectList(new LambdaQueryWrapper<SysRole>()
+                .in(SysRole::getRoleCode, Arrays.asList("HEAD_NURSE", "NURSE"))
+                .eq(SysRole::getHospitalId, 0L));
+        List<Long> baseRoleIds = baseRoles.stream().map(SysRole::getId).collect(Collectors.toList());
+        if (!baseRoleIds.isEmpty()) {
+            userRoleMapper.delete(new LambdaQueryWrapper<SysUserRole>()
+                    .eq(SysUserRole::getUserType, userType)
+                    .eq(SysUserRole::getUserId, userId)
+                    .in(SysUserRole::getRoleId, baseRoleIds));
+        }
+        SysUserRole ur = new SysUserRole();
+        ur.setUserType(userType);
+        ur.setUserId(userId);
+        ur.setRoleId(targetRole.getId());
+        ur.setHospitalId(hospitalId == null ? 0L : hospitalId);
+        ur.setDeptId(deptId);
+        ur.setWardIds(wardId == null ? null : String.valueOf(wardId));
+        ur.setStatus(1);
+        ur.setGrantBy(UserContext.getUserId());
+        userRoleMapper.insert(ur);
+        evictUser(userType, userId);
+        log.info("同步账号主角色授权：{}:{} -> {}", userType, userId, targetCode);
     }
 
     @Override

@@ -77,6 +77,12 @@ public interface RbacService {
     void ensurePrimaryGrant(String userType, Long userId, String roleCode,
                             Long hospitalId, Long deptId, Long wardId);
 
+    /**
+     * 医护档案修改岗位角色时同步主角色授权（护士长 <-> 普通护士），并立即刷新权限缓存。
+     */
+    void syncPrimaryRole(String userType, Long userId, String roleCode,
+                         Long hospitalId, Long deptId, Long wardId);
+
     /** 重置密码：管理员返回一次性明文，护士返回默认口令说明 */
     Map<String, Object> resetPassword(String userType, Long userId);
 

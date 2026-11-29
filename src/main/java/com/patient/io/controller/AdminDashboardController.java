@@ -6,6 +6,7 @@ import com.patient.io.common.TenantContext;
 import com.patient.io.entity.*;
 import com.patient.io.mapper.*;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.format.annotation.DateTimeFormat;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
@@ -32,20 +33,51 @@ public class AdminDashboardController {
     @Autowired private DailySummaryMapper dailySummaryMapper;
 
     @GetMapping("/overview")
-    public Result<Map<String, Object>> getOverview() {
+    public Result<Map<String, Object>> getOverview(
+            @RequestParam(value = "days", required = false) Integer days,
+            @RequestParam(value = "startDate", required = false) @DateTimeFormat(pattern = "yyyy-MM-dd") LocalDate startDate,
+            @RequestParam(value = "endDate", required = false) @DateTimeFormat(pattern = "yyyy-MM-dd") LocalDate endDate,
+            @RequestParam(value = "wardId", required = false) Long wardId) {
         Map<String, Object> data = new HashMap<>();
+
+        LocalDate today = LocalDate.now();
+        LocalDate rangeEnd = (endDate != null) ? endDate : today;
+        LocalDate rangeStart;
+        if (startDate != null) {
+            rangeStart = startDate.isAfter(rangeEnd) ? rangeEnd : startDate;
+            // 最多查询 60 天，防止大跨度慢查询
+            if (rangeStart.isBefore(rangeEnd.minusDays(59))) {
+                rangeStart = rangeEnd.minusDays(59);
+            }
+        } else {
+            int span = (days != null && days >= 1) ? Math.min(days, 60) : 1;
+            rangeStart = rangeEnd.minusDays(span - 1L);
+        }
+        data.put("rangeStart", rangeStart.toString());
+        data.put("rangeEnd", rangeEnd.toString());
 
         // 若当前未选择医院（超管全景），统计医院总数；若选择医院，显示当前医院信息
         Long hospId = TenantContext.getHospitalId();
         data.put("currentHospitalId", hospId);
         data.put("hospitalCount", hospitalMapper.selectCount(new LambdaQueryWrapper<Hospital>().eq(Hospital::getStatus, 1)));
 
-        // 下面全部由租户插件自动过滤当前医院
+        // 下面全部由租户插件自动过滤当前医院；若指定 wardId 则按病区收窄
         Long wardCount = wardMapper.selectCount(new LambdaQueryWrapper<Ward>().eq(Ward::getStatus, 1));
-        Long totalBeds = bedMapper.selectCount(null);
-        Long occupiedBeds = bedMapper.selectCount(new LambdaQueryWrapper<Bed>().eq(Bed::getStatus, 1));
-        Long inPatients = patientMapper.selectCount(new LambdaQueryWrapper<Patient>().eq(Patient::getStatus, 1));
-        Long nurseCount = nurseMapper.selectCount(new LambdaQueryWrapper<Nurse>().eq(Nurse::getStatus, 1));
+        LambdaQueryWrapper<Bed> totalBedQw = new LambdaQueryWrapper<>();
+        LambdaQueryWrapper<Bed> occBedQw = new LambdaQueryWrapper<Bed>().eq(Bed::getStatus, 1);
+        LambdaQueryWrapper<Patient> inPatQw = new LambdaQueryWrapper<Patient>().eq(Patient::getStatus, 1);
+        LambdaQueryWrapper<Nurse> nurseQw = new LambdaQueryWrapper<Nurse>().eq(Nurse::getStatus, 1);
+        if (wardId != null && wardId > 0) {
+            totalBedQw.eq(Bed::getWardId, wardId);
+            occBedQw.eq(Bed::getWardId, wardId);
+            inPatQw.eq(Patient::getWardId, wardId);
+            nurseQw.eq(Nurse::getWardId, wardId);
+        }
+
+        Long totalBeds = bedMapper.selectCount(totalBedQw);
+        Long occupiedBeds = bedMapper.selectCount(occBedQw);
+        Long inPatients = patientMapper.selectCount(inPatQw);
+        Long nurseCount = nurseMapper.selectCount(nurseQw);
 
         data.put("wardCount", wardCount);
         data.put("bedCount", totalBeds);
@@ -62,11 +94,20 @@ public class AdminDashboardController {
         data.put("bedUsageRate", bedUsageRate);
 
         // 查在院病患列表以提取更多指标
-        List<Patient> currentInPatients = patientMapper.selectList(new LambdaQueryWrapper<Patient>().eq(Patient::getStatus, 1));
-        LocalDate today = LocalDate.now();
+        List<Patient> currentInPatients = patientMapper.selectList(inPatQw);
+        final LocalDate effStart = rangeStart;
+        final LocalDate effEnd = rangeEnd;
 
-        long routineCount = currentInPatients.stream().filter(p -> today.equals(p.getAdmissionDate()) && !"EMERGENCY".equalsIgnoreCase(p.getAdmissionType())).count();
-        long emergencyCount = currentInPatients.stream().filter(p -> today.equals(p.getAdmissionDate()) && "EMERGENCY".equalsIgnoreCase(p.getAdmissionType())).count();
+        long routineCount = currentInPatients.stream()
+                .filter(p -> p.getAdmissionDate() != null
+                        && !p.getAdmissionDate().isBefore(effStart)
+                        && !p.getAdmissionDate().isAfter(effEnd)
+                        && !"EMERGENCY".equalsIgnoreCase(p.getAdmissionType())).count();
+        long emergencyCount = currentInPatients.stream()
+                .filter(p -> p.getAdmissionDate() != null
+                        && !p.getAdmissionDate().isBefore(effStart)
+                        && !p.getAdmissionDate().isAfter(effEnd)
+                        && "EMERGENCY".equalsIgnoreCase(p.getAdmissionType())).count();
         long needIoCount = currentInPatients.stream().filter(p -> p.getNeedIoRecord() == null || p.getNeedIoRecord() == 1).count();
         long tubeCount = currentInPatients.stream().filter(p -> p.getDrainageTubes() != null && !p.getDrainageTubes().trim().isEmpty()).count();
 
@@ -75,9 +116,19 @@ public class AdminDashboardController {
         data.put("needIoPatientCount", needIoCount);
         data.put("tubePatientCount", tubeCount);
 
-        // 今日出入量记录
-        List<IntakeRecord> todayIntakes = intakeRecordMapper.selectList(new LambdaQueryWrapper<IntakeRecord>().eq(IntakeRecord::getRecordDate, today));
-        List<OutputRecord> todayOutputs = outputRecordMapper.selectList(new LambdaQueryWrapper<OutputRecord>().eq(OutputRecord::getRecordDate, today));
+        // 区间出入量记录
+        LambdaQueryWrapper<IntakeRecord> intakeQw = new LambdaQueryWrapper<IntakeRecord>()
+                .ge(IntakeRecord::getRecordDate, rangeStart)
+                .le(IntakeRecord::getRecordDate, rangeEnd);
+        LambdaQueryWrapper<OutputRecord> outputQw = new LambdaQueryWrapper<OutputRecord>()
+                .ge(OutputRecord::getRecordDate, rangeStart)
+                .le(OutputRecord::getRecordDate, rangeEnd);
+        if (wardId != null && wardId > 0) {
+            intakeQw.eq(IntakeRecord::getWardId, wardId);
+            outputQw.eq(OutputRecord::getWardId, wardId);
+        }
+        List<IntakeRecord> todayIntakes = intakeRecordMapper.selectList(intakeQw);
+        List<OutputRecord> todayOutputs = outputRecordMapper.selectList(outputQw);
 
         long todayIntakeCount = todayIntakes.size();
         long todayOutputCount = todayOutputs.size();
@@ -145,13 +196,22 @@ public class AdminDashboardController {
         }
         data.put("outputTypeStats", outputTypeStats);
 
-        // 近7天出入量趋势
+        // 趋势图：区间为单日时仍展示近 7 天趋势；否则按所选区间展开（最多 15 个点避免柱状图拥挤）
+        LocalDate trendStart = rangeStart.equals(rangeEnd) ? rangeEnd.minusDays(6) : rangeStart;
+        if (trendStart.isBefore(rangeEnd.minusDays(14))) {
+            trendStart = rangeEnd.minusDays(14);
+        }
         DateTimeFormatter df = DateTimeFormatter.ofPattern("MM-dd");
         List<Map<String, Object>> trend7Days = new ArrayList<>();
-        for (int i = 6; i >= 0; i--) {
-            LocalDate d = today.minusDays(i);
-            Long inCount = intakeRecordMapper.selectCount(new LambdaQueryWrapper<IntakeRecord>().eq(IntakeRecord::getRecordDate, d));
-            Long outCount = outputRecordMapper.selectCount(new LambdaQueryWrapper<OutputRecord>().eq(OutputRecord::getRecordDate, d));
+        for (LocalDate d = trendStart; !d.isAfter(rangeEnd); d = d.plusDays(1)) {
+            LambdaQueryWrapper<IntakeRecord> inDayQw = new LambdaQueryWrapper<IntakeRecord>().eq(IntakeRecord::getRecordDate, d);
+            LambdaQueryWrapper<OutputRecord> outDayQw = new LambdaQueryWrapper<OutputRecord>().eq(OutputRecord::getRecordDate, d);
+            if (wardId != null && wardId > 0) {
+                inDayQw.eq(IntakeRecord::getWardId, wardId);
+                outDayQw.eq(OutputRecord::getWardId, wardId);
+            }
+            Long inCount = intakeRecordMapper.selectCount(inDayQw);
+            Long outCount = outputRecordMapper.selectCount(outDayQw);
 
             Map<String, Object> point = new HashMap<>();
             point.put("date", d.format(df));
@@ -196,15 +256,20 @@ public class AdminDashboardController {
         }
         data.put("wardStatsList", wardStatsList);
 
-        // 今日出入量失衡或异常预警患者
+        // 今日出入量失衡或异常预警患者（若指定 wardId 则仅展示该病区在院患者）
         List<DailySummary> abnormalSummaries = dailySummaryMapper.selectList(
                 new LambdaQueryWrapper<DailySummary>()
-                        .eq(DailySummary::getRecordDate, today)
+                        .eq(DailySummary::getRecordDate, rangeEnd)
                         .eq(DailySummary::getIsAbnormal, 1)
         );
+        Map<Long, Patient> patientMap = currentInPatients.stream().collect(Collectors.toMap(Patient::getId, p -> p, (k1, k2) -> k1));
+        if (wardId != null && wardId > 0) {
+            abnormalSummaries = abnormalSummaries.stream()
+                    .filter(s -> patientMap.containsKey(s.getPatientId()))
+                    .collect(Collectors.toList());
+        }
         data.put("todayAbnormalCount", abnormalSummaries.size());
 
-        Map<Long, Patient> patientMap = currentInPatients.stream().collect(Collectors.toMap(Patient::getId, p -> p, (k1, k2) -> k1));
         Map<Long, Ward> wardEntityMap = wardList.stream().collect(Collectors.toMap(Ward::getId, w -> w, (k1, k2) -> k1));
 
         List<Map<String, Object>> abnormalPatientList = new ArrayList<>();

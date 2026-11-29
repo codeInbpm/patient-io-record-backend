@@ -4,6 +4,8 @@ import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.patient.io.common.Result;
 import com.patient.io.dto.InfusionCreateDTO;
 import com.patient.io.dto.InfusionEndDTO;
+import com.patient.io.dto.InfusionPatrolDTO;
+import com.patient.io.entity.InfusionPatrol;
 import com.patient.io.service.InfusionService;
 import com.patient.io.vo.InfusionVO;
 import lombok.RequiredArgsConstructor;
@@ -99,6 +101,23 @@ public class InfusionController {
     @GetMapping("/drug-coverage")
     public Result<Map<String, Object>> drugCoverage() {
         return Result.success(infusionService.drugCoverage());
+    }
+
+    /**
+     * F13 补液巡视打卡
+     */
+    @PostMapping("/{id}/patrol")
+    public Result<InfusionPatrol> addPatrol(@PathVariable("id") Long id,
+                                            @RequestBody(required = false) InfusionPatrolDTO dto) {
+        return Result.success(infusionService.addPatrol(id, dto));
+    }
+
+    /**
+     * F13 查询某组补液的巡视轨迹
+     */
+    @GetMapping("/{id}/patrols")
+    public Result<List<InfusionPatrol>> listPatrols(@PathVariable("id") Long id) {
+        return Result.success(infusionService.listPatrols(id));
     }
 
     /**

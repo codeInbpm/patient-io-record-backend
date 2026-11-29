@@ -65,8 +65,30 @@ public final class DictDefaults {
                         i("NASOBILIARY", "鼻胆管"), i("ABDOM_DRAIN", "腹腔引流管"),
                         i("OTHER", "其他管道"))));
 
-        ALL.add(new TypeDef("nurse_role", "医护岗位角色", "护士档案岗位",
-                Arrays.asList(i("HEAD_NURSE", "护士长"), i("NURSE", "责任护士"))));
+        ALL.add(new TypeDef("nurse_role", "医护岗位角色", "护士档案岗位（护士长、责任制、中夜班、主班、其他、护理员）",
+                Arrays.asList(
+                        i("HEAD_NURSE", "护士长"),
+                        i("RESPONSIBLE", "责任制"),
+                        i("NIGHT_ROTATION", "中夜班"),
+                        i("PRIMARY_DUTY", "主班"),
+                        i("OTHER", "其他"),
+                        i("CARE_WORKER", "护理员"))));
+
+        ALL.add(new TypeDef("nurse_level", "医护能级", "护理人员能级分级（N0-N4/无）",
+                Arrays.asList(i("N4", "N4"), i("N3", "N3"), i("N2", "N2"),
+                        i("N1", "N1"), i("N0", "N0"), i("无", "无"))));
+
+        ALL.add(new TypeDef("shift_type", "排班班次", "病区真实排班班次与休假类型",
+                Arrays.asList(
+                        i("DAY_7", "日七班"),
+                        i("NIGHT", "夜班"),
+                        i("DAY", "日班"),
+                        i("SPLIT", "两头班"),
+                        i("MORNING", "早班"),
+                        i("ELEVEN_7", "十一七"),
+                        i("REST", "休"),
+                        i("ANNUAL_LEAVE", "年休"),
+                        i("SICK_LEAVE", "病假"))));
 
         ALL.add(new TypeDef("infusion_usage", "补液给药用法", "补液登记的给药途径，可自定义扩展",
                 Arrays.asList(i("ivg", "静滴"), i("ibn", "静推"), i("ivdrip", "静脉滴注"),

@@ -53,6 +53,7 @@ public class SpecialHandoverVO {
     private String successorNurseName;
     @JsonFormat(pattern = "yyyy-MM-dd HH:mm:ss")
     private LocalDateTime successorConfirmTime;
+    private String successorSignatureUrl;
     private String handoverNotes;
 
     private Integer headNurseSigned;

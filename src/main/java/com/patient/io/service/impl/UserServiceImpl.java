@@ -137,11 +137,12 @@ public class UserServiceImpl extends ServiceImpl<SysUserMapper, SysUser> impleme
             }
         }
 
-        // 绑定更新
+        // 绑定更新（微信端角色统一归口为 HEAD_NURSE 或 NURSE，便于小程序端权限判断）
         nurse.setBoundUserId(userId);
         nurseMapper.updateById(nurse);
 
-        user.setRole(nurse.getRole()); // HEAD_NURSE 或 NURSE
+        String wxRole = "HEAD_NURSE".equals(nurse.getRole()) ? "HEAD_NURSE" : "NURSE";
+        user.setRole(wxRole);
         user.setBindStatus(1);
         user.setBindRefId(nurse.getId());
         updateById(user);

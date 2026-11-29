@@ -119,9 +119,15 @@ public class AdminPermissionInterceptor implements HandlerInterceptor {
         }
 
         if (!backendUser) {
-            auditService.fail("PERM_DENY", "API", uri, "非后台账号访问后台接口：" + role);
-            send(response, 403, "责任护士与家属请使用小程序端，后台不开放");
-            return false;
+            // /v1/admin/** 为纯后台接口，非后台账号一律拒绝；
+            // 非 /v1/admin/**（如 /v1/patients、/v1/infusion、/v1/fluid-records 等）同时服务于小程序端责任护士与家属，
+            // 放行交由业务层自身的登录/租户/病区校验处理。
+            if (uri.startsWith("/v1/admin/")) {
+                auditService.fail("PERM_DENY", "API", uri, "非后台账号访问后台接口：" + role);
+                send(response, 403, "责任护士与家属请使用小程序端，后台不开放");
+                return false;
+            }
+            return true;
         }
         if (!perms.contains(need)) {
             auditService.fail("PERM_DENY", "API", uri, "缺权限 " + need + "（role=" + role + "）");

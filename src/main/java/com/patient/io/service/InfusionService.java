@@ -3,6 +3,8 @@ package com.patient.io.service;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.patient.io.dto.InfusionCreateDTO;
 import com.patient.io.dto.InfusionEndDTO;
+import com.patient.io.dto.InfusionPatrolDTO;
+import com.patient.io.entity.InfusionPatrol;
 import com.patient.io.vo.InfusionVO;
 
 import java.time.LocalDate;
@@ -54,4 +56,14 @@ public interface InfusionService {
      * 药品结构化覆盖率：total-总记录数, withDrug-有结构化用药的记录数, coverage-覆盖率百分比
      */
     Map<String, Object> drugCoverage();
+
+    /**
+     * F13 补液巡视打卡
+     */
+    InfusionPatrol addPatrol(Long infusionId, InfusionPatrolDTO dto);
+
+    /**
+     * F13 查询某组补液的巡视轨迹
+     */
+    List<InfusionPatrol> listPatrols(Long infusionId);
 }

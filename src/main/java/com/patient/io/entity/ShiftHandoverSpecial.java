@@ -56,6 +56,7 @@ public class ShiftHandoverSpecial implements Serializable {
     private Long successorNurseId;
     private String successorNurseName;
     private LocalDateTime successorConfirmTime;
+    private String successorSignatureUrl;
     private String handoverNotes;
 
     private Integer headNurseSigned;

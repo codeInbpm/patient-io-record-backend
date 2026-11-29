@@ -1,6 +1,7 @@
 package com.patient.io.controller;
 
 import com.patient.io.common.Result;
+import com.patient.io.dto.HandoverReceiveDTO;
 import com.patient.io.dto.SpecialHandoverSaveDTO;
 import com.patient.io.service.ShiftHandoverSpecialService;
 import com.patient.io.vo.SpecialHandoverVO;
@@ -50,11 +51,12 @@ public class ShiftHandoverSpecialController {
     }
 
     /**
-     * 接班护士确认接班
+     * 接班护士确认接班（小程序端手写签名确认）
      */
     @PostMapping("/confirm/{id}")
-    public Result<Void> confirmHandover(@PathVariable("id") Long id) {
-        handoverSpecialService.confirmHandover(id);
+    public Result<Void> confirmHandover(@PathVariable("id") Long id,
+                                        @RequestBody(required = false) HandoverReceiveDTO dto) {
+        handoverSpecialService.confirmHandover(id, dto);
         return Result.success();
     }
 

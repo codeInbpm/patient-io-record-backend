@@ -15,9 +15,11 @@ public class Nurse implements Serializable {
 
     @TableId(type = IdType.AUTO)
     private Long id;
-    private String jobNumber;   // 6位纯数字唯一工号
+    private String jobNumber;   // 唯一工号(支持6位数字或护理员字母工号)
     private String realName;
-    private String role;        // HEAD_NURSE, NURSE
+    private String role;        // 岗位角色字典值：HEAD_NURSE/RESPONSIBLE/NIGHT_ROTATION/PRIMARY_DUTY/OTHER/CARE_WORKER
+    private String nurseLevel;  // 能级：N0/N1/N2/N3/N4/无
+    private Integer workYears;  // 工龄(年)
     private Long hospitalId;
     private String hospitalName;
     private Long deptId;

@@ -65,6 +65,8 @@ public class NurseServiceImpl implements NurseService {
             vo.setRealName(n.getRealName());
             vo.setJobNumber(n.getJobNumber());
             vo.setRole(n.getRole());
+            vo.setNurseLevel(n.getNurseLevel());
+            vo.setWorkYears(n.getWorkYears());
             vo.setWardId(n.getWardId());
             vo.setWardName(n.getWardName());
             vo.setStatus(n.getStatus());
@@ -141,6 +143,8 @@ public class NurseServiceImpl implements NurseService {
                     .jobNumber(nurse.getJobNumber())
                     .realName(nurse.getRealName())
                     .role(nurse.getRole())
+                    .nurseLevel(nurse.getNurseLevel())
+                    .workYears(nurse.getWorkYears())
                     .hospitalId(nurse.getHospitalId())
                     .hospitalName(nurse.getHospitalName())
                     .deptId(nurse.getDeptId())
@@ -168,16 +172,18 @@ public class NurseServiceImpl implements NurseService {
         checkHeadNursePermission();
 
         String jobNumber = dto.getJobNumber().trim();
-        if (jobNumber.length() != 6 || !jobNumber.matches("\\d{6}")) {
-            throw new BusinessException("工号必须为6位纯数字");
+        if (!jobNumber.matches("^[A-Za-z0-9_-]{2,20}$")) {
+            throw new BusinessException("工号格式仅支持2-20位字母、数字、下划线或横杠");
         }
 
         Nurse nurse;
+        String oldRole = null;
         if (dto.getId() != null) {
             nurse = nurseMapper.selectById(dto.getId());
             if (nurse == null) {
                 throw new BusinessException("护士档案不存在");
             }
+            oldRole = nurse.getRole();
             // 校验工号修改是否与其他人冲突
             LambdaQueryWrapper<Nurse> chk = new LambdaQueryWrapper<>();
             chk.eq(Nurse::getJobNumber, jobNumber).ne(Nurse::getId, dto.getId());
@@ -192,13 +198,15 @@ public class NurseServiceImpl implements NurseService {
                 throw new BusinessException("工号 " + jobNumber + " 已存在，请使用其他工号");
             }
             nurse = new Nurse();
-            nurse.setRole(dto.getRole() != null ? dto.getRole() : "NURSE");
+            nurse.setRole(dto.getRole() != null ? dto.getRole() : "RESPONSIBLE");
             nurse.setStatus(1);
         }
 
         if (dto.getRole() != null) {
             nurse.setRole(dto.getRole());
         }
+        nurse.setNurseLevel(dto.getNurseLevel());
+        nurse.setWorkYears(dto.getWorkYears());
         nurse.setJobNumber(jobNumber);
         nurse.setRealName(dto.getRealName().trim());
         nurse.setPhone(dto.getPhone());
@@ -254,6 +262,17 @@ public class NurseServiceImpl implements NurseService {
             // 新护士默认拿到主角色授权，避免「已迁移」状态下新账号无任何权限
             rbacService.ensurePrimaryGrant("NURSE", nurse.getId(), nurse.getRole(),
                     nurse.getHospitalId(), nurse.getDeptId(), nurse.getWardId());
+        } else if (oldRole != null && !oldRole.equals(nurse.getRole())) {
+            // 更改角色时同步更新 RBAC 主角色授权与已绑定微信用户的角色
+            rbacService.syncPrimaryRole("NURSE", nurse.getId(), nurse.getRole(),
+                    nurse.getHospitalId(), nurse.getDeptId(), nurse.getWardId());
+            if (nurse.getBoundUserId() != null) {
+                SysUser boundUser = sysUserMapper.selectById(nurse.getBoundUserId());
+                if (boundUser != null) {
+                    boundUser.setRole("HEAD_NURSE".equals(nurse.getRole()) ? "HEAD_NURSE" : "NURSE");
+                    sysUserMapper.updateById(boundUser);
+                }
+            }
         }
 
         return NurseManageVO.builder()
@@ -261,6 +280,8 @@ public class NurseServiceImpl implements NurseService {
                 .jobNumber(nurse.getJobNumber())
                 .realName(nurse.getRealName())
                 .role(nurse.getRole())
+                .nurseLevel(nurse.getNurseLevel())
+                .workYears(nurse.getWorkYears())
                 .hospitalId(nurse.getHospitalId())
                 .hospitalName(nurse.getHospitalName())
                 .deptId(nurse.getDeptId())
