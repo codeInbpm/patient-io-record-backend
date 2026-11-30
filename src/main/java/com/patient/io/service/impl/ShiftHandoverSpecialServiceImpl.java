@@ -207,7 +207,8 @@ public class ShiftHandoverSpecialServiceImpl implements ShiftHandoverSpecialServ
         boolean isNew = (record == null);
         if (isNew) {
             record = new ShiftHandoverSpecial();
-            record.setHospitalId(1L);
+            Long currentHospId = com.patient.io.common.TenantContext.getHospitalId();
+            record.setHospitalId(currentHospId != null ? currentHospId : 1L);
             record.setWardId(dto.getWardId());
             record.setHandoverDate(dto.getHandoverDate());
             record.setShiftType(StrUtil.isNotBlank(dto.getShiftType()) ? dto.getShiftType() : "ALL_DAY");

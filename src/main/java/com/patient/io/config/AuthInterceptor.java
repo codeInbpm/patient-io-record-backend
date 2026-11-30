@@ -42,7 +42,6 @@ public class AuthInterceptor implements HandlerInterceptor {
         }
         if (uri.contains("/admin/auth/login")
                 || uri.contains("/auth/wx-login")
-                || uri.contains("/auth/mock-login")
                 || uri.contains("/swagger")
                 || uri.contains("/webjars")
                 || uri.contains("/doc.html")) {

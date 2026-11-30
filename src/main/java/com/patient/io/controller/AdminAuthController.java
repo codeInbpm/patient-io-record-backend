@@ -126,9 +126,13 @@ public class AdminAuthController {
             return Result.success(resp);
         }
 
-        // 2. 尝试通过医护名册表登录（工号登录）
+        // 2. 尝试通过医护名册表登录（工号登录，按租户精确隔离，避免跨院同工号冲突）
+        if (inputHospital == null) {
+            throw new BusinessException("请输入所属医院租户编码或名称");
+        }
         Nurse nurse = nurseMapper.selectOne(
                 new LambdaQueryWrapper<Nurse>()
+                        .eq(Nurse::getHospitalId, inputHospital.getId())
                         .eq(Nurse::getJobNumber, username)
         );
 
@@ -137,22 +141,20 @@ public class AdminAuthController {
                 throw new BusinessException("该医护人员档案已停用");
             }
 
-            // 护士初始密码默认为 123456 或手机号后6位
+            // 严格口令校验：禁止空密码；已登记手机号必须匹配手机号后 6 位；未登记手机号才允许初始口令 123456
             String pwd = req.getPassword() != null ? req.getPassword().trim() : "";
-            boolean pwdMatch = "123456".equals(pwd)
-                    || (nurse.getPhone() != null && nurse.getPhone().length() >= 6 && nurse.getPhone().endsWith(pwd))
-                    || nurse.getJobNumber().equals(pwd);
+            boolean pwdMatch = false;
+            if (pwd.length() >= 6) {
+                String phone = nurse.getPhone() != null ? nurse.getPhone().trim() : "";
+                if (phone.length() >= 6) {
+                    pwdMatch = phone.substring(phone.length() - 6).equals(pwd);
+                } else {
+                    pwdMatch = "123456".equals(pwd);
+                }
+            }
 
             if (!pwdMatch) {
-                throw new BusinessException("工号或密码错误（默认初始密码为 123456）");
-            }
-
-            // 医护人员必须录入所属租户，且必须与档案所属医院一致
-            if (inputHospital == null) {
-                throw new BusinessException("请输入所属医院租户编码或名称");
-            }
-            if (nurse.getHospitalId() == null || !nurse.getHospitalId().equals(inputHospital.getId())) {
-                throw new BusinessException("该工号不属于所录入的医院租户");
+                throw new BusinessException("工号或密码错误（已登记手机号请使用手机号后 6 位）");
             }
 
             Map<String, Object> claims = new HashMap<>();
