@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.patient.io.mapper.PatientOverviewMapper">
+
+    <select id="selectPatientWithWard" resultType="com.patient.io.vo.PatientWithWardVO">
+        SELECT p.id,
+               p.hospital_id,
+               p.patient_name,
+               p.bed_no,
+               p.hospital_no,
+               p.gender,
+               p.age,
+               p.ward_id,
+               w.ward_name,
+               w.building,
+               p.diagnosis,
+               p.nursing_level,
+               p.admission_date,
+               p.weight,
+               p.drainage_tubes,
+               p.status
+        FROM patient p
+        LEFT JOIN ward w ON p.ward_id = w.id
+        WHERE p.id = #{patientId}
+        LIMIT 1
+    </select>
+
+    <select id="selectResponsibleNurseNames" resultType="java.lang.String">
+        SELECT n.real_name
+        FROM nurse_patient_relation r
+        JOIN nurse n ON r.nurse_id = n.id
+        WHERE r.patient_id = #{patientId}
+          AND n.real_name IS NOT NULL
+    </select>
+
+</mapper>

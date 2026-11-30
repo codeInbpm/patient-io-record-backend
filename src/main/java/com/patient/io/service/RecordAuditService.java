@@ -1,14 +1,18 @@
 package com.patient.io.service;
 
 import com.patient.io.common.UserContext;
+import com.patient.io.entity.IntakeRecord;
+import com.patient.io.entity.OutputRecord;
+import com.patient.io.entity.RecordDeleteLog;
+import com.patient.io.mapper.IntakeRecordMapper;
+import com.patient.io.mapper.OutputRecordMapper;
+import com.patient.io.mapper.RecordDeleteLogMapper;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 
+import java.math.BigDecimal;
 import java.time.LocalDateTime;
-import java.util.List;
-import java.util.Map;
 
 /**
  * 出入量记录删除留痕
@@ -19,16 +23,20 @@ import java.util.Map;
 public class RecordAuditService {
 
     @Autowired
-    private JdbcTemplate jdbcTemplate;
+    private IntakeRecordMapper intakeRecordMapper;
+
+    @Autowired
+    private OutputRecordMapper outputRecordMapper;
+
+    @Autowired
+    private RecordDeleteLogMapper recordDeleteLogMapper;
 
     public void logIntakeDelete(Long recordId, String reason) {
         try {
-            List<Map<String, Object>> rows = jdbcTemplate.queryForList(
-                    "SELECT patient_id, amount, item_name, record_time FROM intake_record WHERE id = ?", recordId);
-            if (!rows.isEmpty()) {
-                Map<String, Object> row = rows.get(0);
-                insert("INTAKE", recordId, row.get("patient_id"), row.get("amount"),
-                        String.valueOf(row.get("item_name")), row.get("record_time"), reason);
+            IntakeRecord record = intakeRecordMapper.selectById(recordId);
+            if (record != null) {
+                insert("INTAKE", recordId, record.getPatientId(), record.getAmount(),
+                        record.getItemName(), record.getRecordTime(), reason);
             }
         } catch (Exception e) {
             log.warn("记录入量删除留痕失败: {}", e.getMessage());
@@ -37,25 +45,29 @@ public class RecordAuditService {
 
     public void logOutputDelete(Long recordId, String reason) {
         try {
-            List<Map<String, Object>> rows = jdbcTemplate.queryForList(
-                    "SELECT patient_id, amount, output_type, record_time FROM output_record WHERE id = ?", recordId);
-            if (!rows.isEmpty()) {
-                Map<String, Object> row = rows.get(0);
-                insert("OUTPUT", recordId, row.get("patient_id"), row.get("amount"),
-                        String.valueOf(row.get("output_type")), row.get("record_time"), reason);
+            OutputRecord record = outputRecordMapper.selectById(recordId);
+            if (record != null) {
+                insert("OUTPUT", recordId, record.getPatientId(), record.getAmount(),
+                        record.getOutputType(), record.getRecordTime(), reason);
             }
         } catch (Exception e) {
             log.warn("记录出量删除留痕失败: {}", e.getMessage());
         }
     }
 
-    private void insert(String category, Long recordId, Object patientId, Object amount,
-                        String itemName, Object recordTime, String reason) {
-        jdbcTemplate.update(
-                "INSERT INTO record_delete_log (category, record_id, patient_id, amount, item_name, record_time, reason, operator_id, operator_role, create_time) " +
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                category, recordId, patientId, amount, itemName, recordTime,
-                reason == null ? "" : reason,
-                UserContext.getUserId(), UserContext.getRole(), LocalDateTime.now());
+    private void insert(String category, Long recordId, Long patientId, BigDecimal amount,
+                        String itemName, LocalDateTime recordTime, String reason) {
+        RecordDeleteLog logEntity = new RecordDeleteLog();
+        logEntity.setCategory(category);
+        logEntity.setRecordId(recordId);
+        logEntity.setPatientId(patientId);
+        logEntity.setAmount(amount);
+        logEntity.setItemName(itemName);
+        logEntity.setRecordTime(recordTime);
+        logEntity.setReason(reason == null ? "" : reason);
+        logEntity.setOperatorId(UserContext.getUserId());
+        logEntity.setOperatorRole(UserContext.getRole());
+        logEntity.setCreateTime(LocalDateTime.now());
+        recordDeleteLogMapper.insert(logEntity);
     }
 }

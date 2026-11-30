@@ -1,18 +1,39 @@
 package com.patient.io.service;
 
 import com.alibaba.fastjson2.JSON;
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.patient.io.common.BusinessException;
 import com.patient.io.common.TenantContext;
 import com.patient.io.common.UserContext;
 import com.patient.io.dto.ScheduleDtos;
+import com.patient.io.entity.Bed;
+import com.patient.io.entity.Nurse;
+import com.patient.io.entity.NursePatientRelation;
+import com.patient.io.entity.NurseSchedule;
+import com.patient.io.entity.NurseScheduleSwapLog;
+import com.patient.io.entity.Patient;
+import com.patient.io.entity.ShiftDefinition;
+import com.patient.io.entity.SysAdminUser;
+import com.patient.io.entity.Ward;
+import com.patient.io.entity.WardDutyGroup;
+import com.patient.io.mapper.BedMapper;
+import com.patient.io.mapper.NurseMapper;
+import com.patient.io.mapper.NursePatientRelationMapper;
+import com.patient.io.mapper.NurseScheduleMapper;
+import com.patient.io.mapper.NurseScheduleSwapLogMapper;
+import com.patient.io.mapper.PatientMapper;
+import com.patient.io.mapper.ShiftDefinitionMapper;
+import com.patient.io.mapper.SysAdminUserMapper;
+import com.patient.io.mapper.WardDutyGroupMapper;
+import com.patient.io.mapper.WardMapper;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
-import java.sql.Date;
 import java.time.DayOfWeek;
 import java.time.LocalDate;
+import java.time.temporal.ChronoUnit;
 import java.time.temporal.TemporalAdjusters;
 import java.util.*;
 import java.util.regex.Matcher;
@@ -32,27 +53,54 @@ public class ScheduleService {
     private static final Pattern RANGE_PATTERN = Pattern.compile("(\\d+)\\s*[-~至]\\s*(\\d+)");
 
     @Autowired
-    private JdbcTemplate jdbcTemplate;
+    private ShiftDefinitionMapper shiftDefinitionMapper;
+
+    @Autowired
+    private WardDutyGroupMapper wardDutyGroupMapper;
+
+    @Autowired
+    private NurseScheduleMapper nurseScheduleMapper;
+
+    @Autowired
+    private NurseScheduleSwapLogMapper swapLogMapper;
+
+    @Autowired
+    private NurseMapper nurseMapper;
+
+    @Autowired
+    private BedMapper bedMapper;
+
+    @Autowired
+    private PatientMapper patientMapper;
+
+    @Autowired
+    private NursePatientRelationMapper relationMapper;
+
+    @Autowired
+    private WardMapper wardMapper;
+
+    @Autowired
+    private SysAdminUserMapper adminUserMapper;
 
     public List<Map<String, Object>> listShiftDefinitions() {
-        List<Map<String, Object>> rows = jdbcTemplate.queryForList(
-                "SELECT id, shift_code, shift_name, short_name, is_work_shift, need_handover, cross_day, " +
-                        "time_desc, segments_json, color, sort_order " +
-                        "FROM shift_definition WHERE status = 1 AND hospital_id = 0 ORDER BY sort_order, id");
+        List<ShiftDefinition> rows = shiftDefinitionMapper.selectList(new LambdaQueryWrapper<ShiftDefinition>()
+                .eq(ShiftDefinition::getStatus, 1)
+                .eq(ShiftDefinition::getHospitalId, 0L)
+                .orderByAsc(ShiftDefinition::getSortOrder, ShiftDefinition::getId));
         List<Map<String, Object>> list = new ArrayList<>();
-        for (Map<String, Object> r : rows) {
+        for (ShiftDefinition r : rows) {
             Map<String, Object> m = new LinkedHashMap<>();
-            m.put("id", r.get("id"));
-            m.put("shiftCode", r.get("shift_code"));
-            m.put("shiftName", r.get("shift_name"));
-            m.put("shortName", r.get("short_name"));
-            m.put("isWorkShift", toInt(r.get("is_work_shift")) == 1);
-            m.put("needHandover", toInt(r.get("need_handover")) == 1);
-            m.put("crossDay", toInt(r.get("cross_day")) == 1);
-            m.put("timeDesc", r.get("time_desc"));
-            m.put("segments", parseJsonList(String.valueOf(r.get("segments_json"))));
-            m.put("color", r.get("color"));
-            m.put("sortOrder", r.get("sort_order"));
+            m.put("id", r.getId());
+            m.put("shiftCode", r.getShiftCode());
+            m.put("shiftName", r.getShiftName());
+            m.put("shortName", r.getShortName());
+            m.put("isWorkShift", r.getIsWorkShift() != null && r.getIsWorkShift() == 1);
+            m.put("needHandover", r.getNeedHandover() != null && r.getNeedHandover() == 1);
+            m.put("crossDay", r.getCrossDay() != null && r.getCrossDay() == 1);
+            m.put("timeDesc", r.getTimeDesc());
+            m.put("segments", parseJsonList(r.getSegmentsJson()));
+            m.put("color", r.getColor());
+            m.put("sortOrder", r.getSortOrder());
             list.add(m);
         }
         return list;
@@ -62,21 +110,21 @@ public class ScheduleService {
         if (wardId == null) {
             return Collections.emptyList();
         }
-        List<Map<String, Object>> rows = jdbcTemplate.queryForList(
-                "SELECT id, ward_id, group_code, group_name, bed_start, bed_end, bed_range_desc, sort_order " +
-                        "FROM ward_duty_group WHERE ward_id = ? AND status = 1 ORDER BY sort_order, id",
-                wardId);
+        List<WardDutyGroup> rows = wardDutyGroupMapper.selectList(new LambdaQueryWrapper<WardDutyGroup>()
+                .eq(WardDutyGroup::getWardId, wardId)
+                .eq(WardDutyGroup::getStatus, 1)
+                .orderByAsc(WardDutyGroup::getSortOrder, WardDutyGroup::getId));
         List<Map<String, Object>> res = new ArrayList<>();
-        for (Map<String, Object> r : rows) {
+        for (WardDutyGroup r : rows) {
             Map<String, Object> m = new LinkedHashMap<>();
-            m.put("id", r.get("id"));
-            m.put("wardId", r.get("ward_id"));
-            m.put("groupCode", r.get("group_code"));
-            m.put("groupName", r.get("group_name"));
-            m.put("bedStart", r.get("bed_start"));
-            m.put("bedEnd", r.get("bed_end"));
-            m.put("bedRangeDesc", r.get("bed_range_desc"));
-            m.put("sortOrder", r.get("sort_order"));
+            m.put("id", r.getId());
+            m.put("wardId", r.getWardId());
+            m.put("groupCode", r.getGroupCode());
+            m.put("groupName", r.getGroupName());
+            m.put("bedStart", r.getBedStart());
+            m.put("bedEnd", r.getBedEnd());
+            m.put("bedRangeDesc", r.getBedRangeDesc());
+            m.put("sortOrder", r.getSortOrder());
             res.add(m);
         }
         return res;
@@ -86,25 +134,25 @@ public class ScheduleService {
     public List<Map<String, Object>> saveDutyGroups(ScheduleDtos.SaveDutyGroups dto) {
         Long wardId = dto.getWardId();
         Long hospitalId = resolveHospitalId(wardId);
-        jdbcTemplate.update("DELETE FROM ward_duty_group WHERE ward_id = ?", wardId);
+        wardDutyGroupMapper.delete(new LambdaQueryWrapper<WardDutyGroup>()
+                .eq(WardDutyGroup::getWardId, wardId));
         if (dto.getGroups() != null) {
             int idx = 1;
             for (ScheduleDtos.DutyGroupItem g : dto.getGroups()) {
                 if (g.getBedStart() == null || g.getBedEnd() == null || g.getBedStart() > g.getBedEnd()) {
                     throw new BusinessException("责任组「" + g.getGroupName() + "」床号区间无效");
                 }
-                String desc = g.getBedStart() + "-" + g.getBedEnd();
-                jdbcTemplate.update(
-                        "INSERT INTO ward_duty_group (hospital_id, ward_id, group_code, group_name, bed_start, bed_end, bed_range_desc, sort_order, status) " +
-                                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)",
-                        hospitalId == null ? 1L : hospitalId,
-                        wardId,
-                        g.getGroupCode().trim(),
-                        g.getGroupName().trim(),
-                        g.getBedStart(),
-                        g.getBedEnd(),
-                        desc,
-                        g.getSortOrder() != null ? g.getSortOrder() : idx);
+                WardDutyGroup entity = new WardDutyGroup();
+                entity.setHospitalId(hospitalId == null ? 1L : hospitalId);
+                entity.setWardId(wardId);
+                entity.setGroupCode(g.getGroupCode().trim());
+                entity.setGroupName(g.getGroupName().trim());
+                entity.setBedStart(g.getBedStart());
+                entity.setBedEnd(g.getBedEnd());
+                entity.setBedRangeDesc(g.getBedStart() + "-" + g.getBedEnd());
+                entity.setSortOrder(g.getSortOrder() != null ? g.getSortOrder() : idx);
+                entity.setStatus(1);
+                wardDutyGroupMapper.insert(entity);
                 idx++;
             }
         }
@@ -136,27 +184,18 @@ public class ScheduleService {
         }
 
         // 查询该病区全部在职医护人员
-        List<Map<String, Object>> nurseRows = jdbcTemplate.queryForList(
-                "SELECT id, job_number, real_name, role, nurse_level, work_years, phone " +
-                        "FROM nurse WHERE ward_id = ? AND status = 1",
-                wardId);
+        List<Nurse> nurseRows = nurseMapper.selectList(new LambdaQueryWrapper<Nurse>()
+                .eq(Nurse::getWardId, wardId)
+                .eq(Nurse::getStatus, 1));
         nurseRows.sort((a, b) -> {
-            int ra = roleRank(String.valueOf(a.get("role")));
-            int rb = roleRank(String.valueOf(b.get("role")));
+            int ra = roleRank(a.getRole());
+            int rb = roleRank(b.getRole());
             if (ra != rb) return Integer.compare(ra, rb);
-            return Long.compare(toLong(a.get("id")), toLong(b.get("id")));
+            return Long.compare(a.getId(), b.getId());
         });
 
-        // 查询本周所有排班记录
-        List<Map<String, Object>> schedRows = jdbcTemplate.queryForList(
-                "SELECT s.id, s.nurse_id, s.schedule_date, s.shift_code, s.duty_group_id, s.duty_group_name, " +
-                        "s.bed_range, s.is_leader, s.is_backup, s.remark, " +
-                        "d.shift_name, d.short_name, d.color, d.is_work_shift, d.time_desc " +
-                        "FROM nurse_schedule s " +
-                        "LEFT JOIN shift_definition d ON d.shift_code = s.shift_code AND d.hospital_id = 0 " +
-                        "WHERE s.ward_id = ? AND s.schedule_date BETWEEN ? AND ?",
-                wardId, Date.valueOf(monday), Date.valueOf(sunday));
-
+        // 查询本周所有排班记录（XML 联表 shift_definition）
+        List<Map<String, Object>> schedRows = nurseScheduleMapper.selectWeekScheduleCells(wardId, monday, sunday);
         Map<String, Map<String, Object>> cellMap = new HashMap<>();
         for (Map<String, Object> s : schedRows) {
             String key = s.get("nurse_id") + "_" + s.get("schedule_date").toString();
@@ -180,15 +219,15 @@ public class ScheduleService {
         }
 
         List<Map<String, Object>> rows = new ArrayList<>();
-        for (Map<String, Object> n : nurseRows) {
-            Long nid = toLong(n.get("id"));
+        for (Nurse n : nurseRows) {
+            Long nid = n.getId();
             Map<String, Object> row = new LinkedHashMap<>();
             row.put("nurseId", nid);
-            row.put("jobNumber", n.get("job_number"));
-            row.put("realName", n.get("real_name"));
-            row.put("role", n.get("role"));
-            row.put("nurseLevel", n.get("nurse_level"));
-            row.put("workYears", n.get("work_years"));
+            row.put("jobNumber", n.getJobNumber());
+            row.put("realName", n.getRealName());
+            row.put("role", n.getRole());
+            row.put("nurseLevel", n.getNurseLevel());
+            row.put("workYears", n.getWorkYears());
             Map<String, Object> cells = new LinkedHashMap<>();
             int workDays = 0;
             int restDays = 0;
@@ -227,12 +266,12 @@ public class ScheduleService {
         Long hospitalId = resolveHospitalId(dto.getWardId());
         String nurseName = queryNurseName(dto.getNurseId());
 
-        Map<String, Object> existing = findCell(dto.getWardId(), dto.getNurseId(), date);
-        String beforeShift = existing == null ? null : String.valueOf(existing.get("shift_code"));
+        NurseSchedule existing = findCell(dto.getWardId(), dto.getNurseId(), date);
+        String beforeShift = existing == null ? null : existing.getShiftCode();
 
         if (isBlank(dto.getShiftCode())) {
             if (existing != null) {
-                jdbcTemplate.update("DELETE FROM nurse_schedule WHERE id = ?", existing.get("id"));
+                nurseScheduleMapper.deleteById(existing.getId());
                 writeSwapLog(hospitalId, dto.getWardId(), "EDIT",
                         dto.getNurseId(), nurseName, date, beforeShift, null,
                         null, null, null, null, null,
@@ -245,42 +284,58 @@ public class ScheduleService {
         String dutyGroupName = null;
         String effectiveBedRange = isBlank(dto.getBedRange()) ? null : dto.getBedRange().trim();
         if (dto.getDutyGroupId() != null) {
-            List<Map<String, Object>> gs = jdbcTemplate.queryForList(
-                    "SELECT group_name, bed_range_desc FROM ward_duty_group WHERE id = ?", dto.getDutyGroupId());
-            if (!gs.isEmpty()) {
-                dutyGroupName = String.valueOf(gs.get(0).get("group_name"));
+            WardDutyGroup group = wardDutyGroupMapper.selectById(dto.getDutyGroupId());
+            if (group != null) {
+                dutyGroupName = group.getGroupName();
                 if (effectiveBedRange == null) {
-                    effectiveBedRange = String.valueOf(gs.get(0).get("bed_range_desc"));
+                    effectiveBedRange = group.getBedRangeDesc();
                 }
             }
         }
 
         Long opId = UserContext.getUserId();
+        String remark = isBlank(dto.getRemark()) ? null : dto.getRemark().trim();
         if (existing == null) {
-            jdbcTemplate.update(
-                    "INSERT INTO nurse_schedule (hospital_id, ward_id, nurse_id, schedule_date, shift_code, " +
-                            "duty_group_id, duty_group_name, bed_range, is_leader, is_backup, remark, created_by, updated_by) " +
-                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    hospitalId == null ? 1L : hospitalId,
-                    dto.getWardId(), dto.getNurseId(), Date.valueOf(date), shiftCode,
-                    dto.getDutyGroupId(), dutyGroupName, effectiveBedRange,
-                    toFlag(dto.getIsLeader()), toFlag(dto.getIsBackup()),
-                    isBlank(dto.getRemark()) ? null : dto.getRemark().trim(),
-                    opId, opId);
+            NurseSchedule entity = new NurseSchedule();
+            entity.setHospitalId(hospitalId == null ? 1L : hospitalId);
+            entity.setWardId(dto.getWardId());
+            entity.setNurseId(dto.getNurseId());
+            entity.setScheduleDate(date);
+            entity.setShiftCode(shiftCode);
+            entity.setDutyGroupId(dto.getDutyGroupId());
+            entity.setDutyGroupName(dutyGroupName);
+            entity.setBedRange(effectiveBedRange);
+            entity.setIsLeader(toFlag(dto.getIsLeader()));
+            entity.setIsBackup(toFlag(dto.getIsBackup()));
+            entity.setRemark(remark);
+            entity.setCreatedBy(opId);
+            entity.setUpdatedBy(opId);
+            nurseScheduleMapper.insert(entity);
         } else {
-            jdbcTemplate.update(
-                    "UPDATE nurse_schedule SET shift_code = ?, duty_group_id = ?, duty_group_name = ?, " +
-                            "bed_range = ?, is_leader = ?, is_backup = ?, remark = ?, updated_by = ? WHERE id = ?",
-                    shiftCode, dto.getDutyGroupId(), dutyGroupName, effectiveBedRange,
-                    toFlag(dto.getIsLeader()), toFlag(dto.getIsBackup()),
-                    isBlank(dto.getRemark()) ? null : dto.getRemark().trim(),
-                    opId, existing.get("id"));
+            nurseScheduleMapper.update(null, new LambdaUpdateWrapper<NurseSchedule>()
+                    .set(NurseSchedule::getShiftCode, shiftCode)
+                    .set(NurseSchedule::getDutyGroupId, dto.getDutyGroupId())
+                    .set(NurseSchedule::getDutyGroupName, dutyGroupName)
+                    .set(NurseSchedule::getBedRange, effectiveBedRange)
+                    .set(NurseSchedule::getIsLeader, toFlag(dto.getIsLeader()))
+                    .set(NurseSchedule::getIsBackup, toFlag(dto.getIsBackup()))
+                    .set(NurseSchedule::getRemark, remark)
+                    .set(NurseSchedule::getUpdatedBy, opId)
+                    .eq(NurseSchedule::getId, existing.getId()));
             if (!Objects.equals(beforeShift, shiftCode)) {
                 writeSwapLog(hospitalId, dto.getWardId(), "EDIT",
                         dto.getNurseId(), nurseName, date, beforeShift, shiftCode,
                         null, null, null, null, null,
                         isBlank(dto.getReason()) ? "调整班次" : dto.getReason());
             }
+        }
+        // 若修改的是今日排班，自动同步责任护士到床位与在院患者，避免手工再点一次同步
+        if (LocalDate.now().equals(date)) {
+            ScheduleDtos.SyncBedsRequest syncReq = new ScheduleDtos.SyncBedsRequest();
+            syncReq.setWardId(dto.getWardId());
+            syncReq.setScheduleDate(date.toString());
+            syncReq.setReplaceAll(true);
+            syncScheduleToBeds(syncReq);
         }
     }
 
@@ -294,37 +349,42 @@ public class ScheduleService {
         LocalDate fromSun = fromMon.plusDays(6);
         LocalDate toSun = toMon.plusDays(6);
 
-        List<Map<String, Object>> srcRows = jdbcTemplate.queryForList(
-                "SELECT hospital_id, ward_id, nurse_id, schedule_date, shift_code, duty_group_id, duty_group_name, " +
-                        "bed_range, is_leader, is_backup, remark " +
-                        "FROM nurse_schedule WHERE ward_id = ? AND schedule_date BETWEEN ? AND ?",
-                dto.getWardId(), Date.valueOf(fromMon), Date.valueOf(fromSun));
+        List<NurseSchedule> srcRows = nurseScheduleMapper.selectList(new LambdaQueryWrapper<NurseSchedule>()
+                .eq(NurseSchedule::getWardId, dto.getWardId())
+                .between(NurseSchedule::getScheduleDate, fromMon, fromSun));
 
         if (srcRows.isEmpty()) {
             throw new BusinessException("来源周（" + fromMon + "）暂无可复制的排班数据");
         }
 
         if (Boolean.TRUE.equals(dto.getOverwrite())) {
-            jdbcTemplate.update(
-                    "DELETE FROM nurse_schedule WHERE ward_id = ? AND schedule_date BETWEEN ? AND ?",
-                    dto.getWardId(), Date.valueOf(toMon), Date.valueOf(toSun));
+            nurseScheduleMapper.delete(new LambdaQueryWrapper<NurseSchedule>()
+                    .eq(NurseSchedule::getWardId, dto.getWardId())
+                    .between(NurseSchedule::getScheduleDate, toMon, toSun));
         }
 
         Long opId = UserContext.getUserId();
         int copied = 0;
-        for (Map<String, Object> r : srcRows) {
-            LocalDate srcDate = LocalDate.parse(r.get("schedule_date").toString());
-            long offset = java.time.temporal.ChronoUnit.DAYS.between(fromMon, srcDate);
+        for (NurseSchedule r : srcRows) {
+            long offset = ChronoUnit.DAYS.between(fromMon, r.getScheduleDate());
             LocalDate targetDate = toMon.plusDays(offset);
 
-            int updated = jdbcTemplate.update(
-                    "INSERT IGNORE INTO nurse_schedule (hospital_id, ward_id, nurse_id, schedule_date, shift_code, " +
-                            "duty_group_id, duty_group_name, bed_range, is_leader, is_backup, remark, created_by, updated_by) " +
-                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    r.get("hospital_id"), r.get("ward_id"), r.get("nurse_id"), Date.valueOf(targetDate),
-                    r.get("shift_code"), r.get("duty_group_id"), r.get("duty_group_name"),
-                    r.get("bed_range"), r.get("is_leader"), r.get("is_backup"), r.get("remark"),
-                    opId, opId);
+            NurseSchedule copy = new NurseSchedule();
+            copy.setHospitalId(r.getHospitalId());
+            copy.setWardId(r.getWardId());
+            copy.setNurseId(r.getNurseId());
+            copy.setScheduleDate(targetDate);
+            copy.setShiftCode(r.getShiftCode());
+            copy.setDutyGroupId(r.getDutyGroupId());
+            copy.setDutyGroupName(r.getDutyGroupName());
+            copy.setBedRange(r.getBedRange());
+            copy.setIsLeader(r.getIsLeader());
+            copy.setIsBackup(r.getIsBackup());
+            copy.setRemark(r.getRemark());
+            copy.setCreatedBy(opId);
+            copy.setUpdatedBy(opId);
+
+            int updated = nurseScheduleMapper.insertIgnoreSchedule(copy);
             if (updated > 0) {
                 copied++;
             }
@@ -355,22 +415,21 @@ public class ScheduleService {
         String fromName = queryNurseName(dto.getFromNurseId());
         String toName = queryNurseName(dto.getToNurseId());
 
-        Map<String, Object> fromCell = findCell(dto.getWardId(), dto.getFromNurseId(), fromDate);
-        Map<String, Object> toCell = findCell(dto.getWardId(), dto.getToNurseId(), toDate);
+        NurseSchedule fromCell = findCell(dto.getWardId(), dto.getFromNurseId(), fromDate);
+        NurseSchedule toCell = findCell(dto.getWardId(), dto.getToNurseId(), toDate);
 
         if ("SWAP".equals(swapType)) {
             if (fromCell == null && toCell == null) {
                 throw new BusinessException("两位医护在所选日期均未排班，无法互换");
             }
-            String fBefore = fromCell == null ? null : String.valueOf(fromCell.get("shift_code"));
-            String tBefore = toCell == null ? null : String.valueOf(toCell.get("shift_code"));
+            String fBefore = fromCell == null ? null : fromCell.getShiftCode();
+            String tBefore = toCell == null ? null : toCell.getShiftCode();
 
-            // 先删掉原两条记录，再按互换后的归属写入
             if (fromCell != null) {
-                jdbcTemplate.update("DELETE FROM nurse_schedule WHERE id = ?", fromCell.get("id"));
+                nurseScheduleMapper.deleteById(fromCell.getId());
             }
             if (toCell != null) {
-                jdbcTemplate.update("DELETE FROM nurse_schedule WHERE id = ?", toCell.get("id"));
+                nurseScheduleMapper.deleteById(toCell.getId());
             }
             if (toCell != null) {
                 insertFromTemplate(hospitalId, dto.getWardId(), dto.getFromNurseId(), fromDate, toCell, opId);
@@ -386,21 +445,25 @@ public class ScheduleService {
             if (fromCell == null) {
                 throw new BusinessException(fromName + " 在 " + fromDate + " 尚未排班，无法安排顶班");
             }
-            String fBefore = String.valueOf(fromCell.get("shift_code"));
-            String tBefore = toCell == null ? null : String.valueOf(toCell.get("shift_code"));
+            String fBefore = fromCell.getShiftCode();
+            String tBefore = toCell == null ? null : toCell.getShiftCode();
             String afterShift = isBlank(dto.getFromAfterShift()) ? "REST" : dto.getFromAfterShift().trim().toUpperCase();
 
-            // 目标护士接手原护士在 fromDate 的班次及责任组
             if (toCell != null) {
-                jdbcTemplate.update("DELETE FROM nurse_schedule WHERE id = ?", toCell.get("id"));
+                nurseScheduleMapper.deleteById(toCell.getId());
             }
             insertFromTemplate(hospitalId, dto.getWardId(), dto.getToNurseId(), fromDate, fromCell, opId);
 
-            // 原护士改为休/假（清空责任组）
-            jdbcTemplate.update(
-                    "UPDATE nurse_schedule SET shift_code = ?, duty_group_id = NULL, duty_group_name = NULL, " +
-                            "bed_range = NULL, is_leader = 0, is_backup = 0, remark = ?, updated_by = ? WHERE id = ?",
-                    afterShift, "由" + toName + "顶班", opId, fromCell.get("id"));
+            nurseScheduleMapper.update(null, new LambdaUpdateWrapper<NurseSchedule>()
+                    .set(NurseSchedule::getShiftCode, afterShift)
+                    .set(NurseSchedule::getDutyGroupId, null)
+                    .set(NurseSchedule::getDutyGroupName, null)
+                    .set(NurseSchedule::getBedRange, null)
+                    .set(NurseSchedule::getIsLeader, 0)
+                    .set(NurseSchedule::getIsBackup, 0)
+                    .set(NurseSchedule::getRemark, "由" + toName + "顶班")
+                    .set(NurseSchedule::getUpdatedBy, opId)
+                    .eq(NurseSchedule::getId, fromCell.getId()));
 
             writeSwapLog(hospitalId, dto.getWardId(), "REPLACE",
                     dto.getFromNurseId(), fromName, fromDate, fBefore, afterShift,
@@ -427,27 +490,26 @@ public class ScheduleService {
 
     public List<Map<String, Object>> listSwapLogs(Long wardId, Integer limit) {
         int lim = (limit == null || limit <= 0 || limit > 200) ? 50 : limit;
-        List<Map<String, Object>> rows = jdbcTemplate.queryForList(
-                "SELECT id, swap_type, from_nurse_name, from_date, from_shift_before, from_shift_after, " +
-                        "to_nurse_name, to_date, to_shift_before, to_shift_after, reason, operator_name, create_time " +
-                        "FROM nurse_schedule_swap_log WHERE ward_id = ? ORDER BY id DESC LIMIT ?",
-                wardId, lim);
+        List<NurseScheduleSwapLog> rows = swapLogMapper.selectList(new LambdaQueryWrapper<NurseScheduleSwapLog>()
+                .eq(NurseScheduleSwapLog::getWardId, wardId)
+                .orderByDesc(NurseScheduleSwapLog::getId)
+                .last("LIMIT " + lim));
         List<Map<String, Object>> list = new ArrayList<>();
-        for (Map<String, Object> r : rows) {
+        for (NurseScheduleSwapLog r : rows) {
             Map<String, Object> m = new LinkedHashMap<>();
-            m.put("id", r.get("id"));
-            m.put("swapType", r.get("swap_type"));
-            m.put("fromNurseName", r.get("from_nurse_name"));
-            m.put("fromDate", r.get("from_date") == null ? null : r.get("from_date").toString());
-            m.put("fromShiftBefore", r.get("from_shift_before"));
-            m.put("fromShiftAfter", r.get("from_shift_after"));
-            m.put("toNurseName", r.get("to_nurse_name"));
-            m.put("toDate", r.get("to_date") == null ? null : r.get("to_date").toString());
-            m.put("toShiftBefore", r.get("to_shift_before"));
-            m.put("toShiftAfter", r.get("to_shift_after"));
-            m.put("reason", r.get("reason"));
-            m.put("operatorName", r.get("operator_name"));
-            m.put("createTime", r.get("create_time"));
+            m.put("id", r.getId());
+            m.put("swapType", r.getSwapType());
+            m.put("fromNurseName", r.getFromNurseName());
+            m.put("fromDate", r.getFromDate() == null ? null : r.getFromDate().toString());
+            m.put("fromShiftBefore", r.getFromShiftBefore());
+            m.put("fromShiftAfter", r.getFromShiftAfter());
+            m.put("toNurseName", r.getToNurseName());
+            m.put("toDate", r.getToDate() == null ? null : r.getToDate().toString());
+            m.put("toShiftBefore", r.getToShiftBefore());
+            m.put("toShiftAfter", r.getToShiftAfter());
+            m.put("reason", r.getReason());
+            m.put("operatorName", r.getOperatorName());
+            m.put("createTime", r.getCreateTime());
             list.add(m);
         }
         return list;
@@ -462,38 +524,32 @@ public class ScheduleService {
         LocalDate date = isBlank(dto.getScheduleDate()) ? LocalDate.now() : parseDate(dto.getScheduleDate());
         Long hospitalId = resolveHospitalId(wardId);
 
-        List<Map<String, Object>> dutyRows = jdbcTemplate.queryForList(
-                "SELECT s.nurse_id, s.shift_code, s.duty_group_id, s.duty_group_name, s.bed_range, " +
-                        "g.bed_start, g.bed_end, d.is_work_shift " +
-                        "FROM nurse_schedule s " +
-                        "LEFT JOIN ward_duty_group g ON g.id = s.duty_group_id " +
-                        "LEFT JOIN shift_definition d ON d.shift_code = s.shift_code AND d.hospital_id = 0 " +
-                        "WHERE s.ward_id = ? AND s.schedule_date = ?",
-                wardId, Date.valueOf(date));
+        List<Map<String, Object>> dutyRows = nurseScheduleMapper.selectDutyRowsForBedSync(wardId, date);
 
-        // 查该病区全部床位及当前在院患者
-        List<Map<String, Object>> beds = jdbcTemplate.queryForList(
-                "SELECT id, bed_no FROM bed WHERE ward_id = ? AND is_deleted = 0", wardId);
+        List<Bed> beds = bedMapper.selectList(new LambdaQueryWrapper<Bed>()
+                .eq(Bed::getWardId, wardId));
         Map<Integer, Long> bedNumToId = new HashMap<>();
-        for (Map<String, Object> b : beds) {
-            Integer num = extractBedNumber(String.valueOf(b.get("bed_no")));
+        for (Bed b : beds) {
+            Integer num = extractBedNumber(b.getBedNo());
             if (num != null) {
-                bedNumToId.put(num, toLong(b.get("id")));
+                bedNumToId.put(num, b.getId());
             }
         }
 
-        List<Map<String, Object>> patients = jdbcTemplate.queryForList(
-                "SELECT id, bed_id FROM patient WHERE ward_id = ? AND status = 1 AND is_deleted = 0", wardId);
+        List<Patient> patients = patientMapper.selectList(new LambdaQueryWrapper<Patient>()
+                .eq(Patient::getWardId, wardId)
+                .eq(Patient::getStatus, 1));
         Map<Long, Long> bedToPatient = new HashMap<>();
-        for (Map<String, Object> p : patients) {
-            if (p.get("bed_id") != null) {
-                bedToPatient.put(toLong(p.get("bed_id")), toLong(p.get("id")));
+        for (Patient p : patients) {
+            if (p.getBedId() != null) {
+                bedToPatient.put(p.getBedId(), p.getId());
             }
         }
 
         boolean replaceAll = dto.getReplaceAll() == null || Boolean.TRUE.equals(dto.getReplaceAll());
         if (replaceAll) {
-            jdbcTemplate.update("DELETE FROM nurse_patient_relation WHERE ward_id = ?", wardId);
+            relationMapper.delete(new LambdaQueryWrapper<NursePatientRelation>()
+                    .eq(NursePatientRelation::getWardId, wardId));
         }
 
         Long assignBy = UserContext.getUserId() != null ? UserContext.getUserId() : 1L;
@@ -517,10 +573,7 @@ public class ScheduleService {
                     continue;
                 }
                 Long patientId = bedToPatient.get(bedId);
-                int rows = jdbcTemplate.update(
-                        "INSERT INTO nurse_patient_relation (hospital_id, nurse_id, ward_id, patient_id, bed_id, assign_by) " +
-                                "VALUES (?, ?, ?, ?, ?, ?) " +
-                                "ON DUPLICATE KEY UPDATE patient_id = VALUES(patient_id), assign_by = VALUES(assign_by)",
+                int rows = nurseScheduleMapper.upsertNursePatientRelation(
                         hospitalId == null ? 1L : hospitalId, nurseId, wardId, patientId, bedId, assignBy);
                 if (rows > 0) {
                     bedBoundCount++;
@@ -552,7 +605,6 @@ public class ScheduleService {
 
         List<Map<String, Object>> currentDuty = queryDutyNurses(wardId, date, Collections.singletonList(code));
 
-        // 根据真实交接规则推导下一班接班日期与候选班次
         LocalDate nextDate;
         List<String> nextShifts;
         String handoverRule;
@@ -610,20 +662,7 @@ public class ScheduleService {
         if (wardId == null || shiftCodes.isEmpty()) {
             return Collections.emptyList();
         }
-        String placeholders = String.join(",", Collections.nCopies(shiftCodes.size(), "?"));
-        List<Object> args = new ArrayList<>();
-        args.add(wardId);
-        args.add(Date.valueOf(date));
-        args.addAll(shiftCodes);
-        List<Map<String, Object>> rows = jdbcTemplate.queryForList(
-                "SELECT s.nurse_id, n.real_name, n.job_number, n.role, s.shift_code, d.shift_name, " +
-                        "s.duty_group_name, s.bed_range, s.is_leader, s.remark " +
-                        "FROM nurse_schedule s " +
-                        "JOIN nurse n ON n.id = s.nurse_id " +
-                        "LEFT JOIN shift_definition d ON d.shift_code = s.shift_code AND d.hospital_id = 0 " +
-                        "WHERE s.ward_id = ? AND s.schedule_date = ? AND s.shift_code IN (" + placeholders + ") " +
-                        "ORDER BY s.is_leader DESC, s.duty_group_id ASC, n.id ASC",
-                args.toArray());
+        List<Map<String, Object>> rows = nurseScheduleMapper.selectDutyNurses(wardId, date, shiftCodes);
         List<Map<String, Object>> res = new ArrayList<>();
         for (Map<String, Object> r : rows) {
             Map<String, Object> m = new LinkedHashMap<>();
@@ -643,22 +682,30 @@ public class ScheduleService {
     }
 
     private void insertFromTemplate(Long hospitalId, Long wardId, Long nurseId, LocalDate date,
-                                    Map<String, Object> tpl, Long opId) {
-        jdbcTemplate.update(
-                "INSERT INTO nurse_schedule (hospital_id, ward_id, nurse_id, schedule_date, shift_code, " +
-                        "duty_group_id, duty_group_name, bed_range, is_leader, is_backup, remark, created_by, updated_by) " +
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                hospitalId == null ? 1L : hospitalId, wardId, nurseId, Date.valueOf(date),
-                tpl.get("shift_code"), tpl.get("duty_group_id"), tpl.get("duty_group_name"),
-                tpl.get("bed_range"), tpl.get("is_leader"), tpl.get("is_backup"), tpl.get("remark"),
-                opId, opId);
+                                    NurseSchedule tpl, Long opId) {
+        NurseSchedule entity = new NurseSchedule();
+        entity.setHospitalId(hospitalId == null ? 1L : hospitalId);
+        entity.setWardId(wardId);
+        entity.setNurseId(nurseId);
+        entity.setScheduleDate(date);
+        entity.setShiftCode(tpl.getShiftCode());
+        entity.setDutyGroupId(tpl.getDutyGroupId());
+        entity.setDutyGroupName(tpl.getDutyGroupName());
+        entity.setBedRange(tpl.getBedRange());
+        entity.setIsLeader(tpl.getIsLeader());
+        entity.setIsBackup(tpl.getIsBackup());
+        entity.setRemark(tpl.getRemark());
+        entity.setCreatedBy(opId);
+        entity.setUpdatedBy(opId);
+        nurseScheduleMapper.insert(entity);
     }
 
-    private Map<String, Object> findCell(Long wardId, Long nurseId, LocalDate date) {
-        List<Map<String, Object>> list = jdbcTemplate.queryForList(
-                "SELECT * FROM nurse_schedule WHERE ward_id = ? AND nurse_id = ? AND schedule_date = ? LIMIT 1",
-                wardId, nurseId, Date.valueOf(date));
-        return list.isEmpty() ? null : list.get(0);
+    private NurseSchedule findCell(Long wardId, Long nurseId, LocalDate date) {
+        return nurseScheduleMapper.selectOne(new LambdaQueryWrapper<NurseSchedule>()
+                .eq(NurseSchedule::getWardId, wardId)
+                .eq(NurseSchedule::getNurseId, nurseId)
+                .eq(NurseSchedule::getScheduleDate, date)
+                .last("LIMIT 1"));
     }
 
     private void writeSwapLog(Long hospitalId, Long wardId, String swapType,
@@ -666,21 +713,29 @@ public class ScheduleService {
                               String fromBefore, String fromAfter,
                               Long toNurseId, String toNurseName, LocalDate toDate,
                               String toBefore, String toAfter, String reason) {
-        jdbcTemplate.update(
-                "INSERT INTO nurse_schedule_swap_log " +
-                        "(hospital_id, ward_id, swap_type, from_nurse_id, from_nurse_name, from_date, " +
-                        "from_shift_before, from_shift_after, to_nurse_id, to_nurse_name, to_date, " +
-                        "to_shift_before, to_shift_after, reason, operator_id, operator_name) " +
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                hospitalId == null ? 1L : hospitalId, wardId, swapType,
-                fromNurseId, fromNurseName, Date.valueOf(fromDate), fromBefore, fromAfter,
-                toNurseId, toNurseName, toDate == null ? null : Date.valueOf(toDate), toBefore, toAfter,
-                reason, UserContext.getUserId(), currentOperatorName());
+        NurseScheduleSwapLog logEntity = new NurseScheduleSwapLog();
+        logEntity.setHospitalId(hospitalId == null ? 1L : hospitalId);
+        logEntity.setWardId(wardId);
+        logEntity.setSwapType(swapType);
+        logEntity.setFromNurseId(fromNurseId);
+        logEntity.setFromNurseName(fromNurseName);
+        logEntity.setFromDate(fromDate);
+        logEntity.setFromShiftBefore(fromBefore);
+        logEntity.setFromShiftAfter(fromAfter);
+        logEntity.setToNurseId(toNurseId);
+        logEntity.setToNurseName(toNurseName);
+        logEntity.setToDate(toDate);
+        logEntity.setToShiftBefore(toBefore);
+        logEntity.setToShiftAfter(toAfter);
+        logEntity.setReason(reason);
+        logEntity.setOperatorId(UserContext.getUserId());
+        logEntity.setOperatorName(currentOperatorName());
+        swapLogMapper.insert(logEntity);
     }
 
     private String queryNurseName(Long nurseId) {
-        List<Map<String, Object>> rows = jdbcTemplate.queryForList("SELECT real_name FROM nurse WHERE id = ?", nurseId);
-        return rows.isEmpty() ? ("医护#" + nurseId) : String.valueOf(rows.get(0).get("real_name"));
+        Nurse nurse = nurseMapper.selectById(nurseId);
+        return nurse == null || nurse.getRealName() == null ? ("医护#" + nurseId) : nurse.getRealName();
     }
 
     private String currentOperatorName() {
@@ -689,9 +744,11 @@ public class ScheduleService {
         if (uid == null) return "系统";
         try {
             if ("SUPER_ADMIN".equals(role) || "HOSPITAL_ADMIN".equals(role)) {
-                return jdbcTemplate.queryForObject("SELECT real_name FROM sys_admin_user WHERE id = ?", String.class, uid);
+                SysAdminUser admin = adminUserMapper.selectById(uid);
+                return admin == null ? null : admin.getRealName();
             }
-            return jdbcTemplate.queryForObject("SELECT real_name FROM nurse WHERE id = ?", String.class, uid);
+            Nurse nurse = nurseMapper.selectById(uid);
+            return nurse == null ? null : nurse.getRealName();
         } catch (Exception e) {
             return "操作人#" + uid;
         }
@@ -701,7 +758,8 @@ public class ScheduleService {
         Long hid = TenantContext.getHospitalId();
         if (hid != null) return hid;
         try {
-            return jdbcTemplate.queryForObject("SELECT hospital_id FROM ward WHERE id = ?", Long.class, wardId);
+            Ward ward = wardMapper.selectById(wardId);
+            return ward == null || ward.getHospitalId() == null ? 1L : ward.getHospitalId();
         } catch (Exception e) {
             return 1L;
         }

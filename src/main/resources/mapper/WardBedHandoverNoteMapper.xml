@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.patient.io.mapper.WardBedHandoverNoteMapper">
+
+    <select id="selectActiveNotesForSheet" resultType="com.patient.io.entity.WardBedHandoverNote">
+        SELECT id,
+               patient_id,
+               bed_no,
+               note_type,
+               content,
+               is_star,
+               shift_date,
+               shift_code,
+               status,
+               done_by_name,
+               done_time,
+               source,
+               created_by_name,
+               create_time
+        FROM ward_bed_handover_note
+        WHERE ward_id = #{wardId}
+          AND (
+              (note_type = 'BASE' AND status = 'ACTIVE')
+              OR (note_type = 'TODO' AND (status = 'ACTIVE' OR (status = 'DONE' AND shift_date = #{shiftDate})))
+              OR (note_type = 'RED' AND shift_date = #{shiftDate} AND status = 'ACTIVE')
+          )
+        ORDER BY is_star DESC, id ASC
+    </select>
+
+</mapper>

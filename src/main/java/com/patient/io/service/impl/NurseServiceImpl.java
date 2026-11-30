@@ -48,7 +48,16 @@ public class NurseServiceImpl implements NurseService {
     private DepartmentMapper departmentMapper;
 
     @Autowired
+    private NurseScheduleMapper nurseScheduleMapper;
+
+    @Autowired
+    private SysUserRoleMapper sysUserRoleMapper;
+
+    @Autowired
     private com.patient.io.service.RbacService rbacService;
+
+    @Autowired(required = false)
+    private com.patient.io.service.AuditService auditService;
 
     @Override
     public List<NurseManageVO> listNurseOptions(Long wardId) {
@@ -332,6 +341,54 @@ public class NurseServiceImpl implements NurseService {
             }
             nurse.setBoundUserId(null);
             nurseMapper.updateById(nurse);
+        }
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public void deleteNurse(Long nurseId) {
+        checkHeadNursePermission();
+        Nurse nurse = nurseMapper.selectById(nurseId);
+        if (nurse == null) {
+            throw new BusinessException("医护档案不存在");
+        }
+        if ("HEAD_NURSE".equals(nurse.getRole())) {
+            throw new BusinessException("不能删除护士长账号");
+        }
+        if (nurseId.equals(UserContext.getUserId()) && "NURSE".equals(UserContext.getUserType())) {
+            throw new BusinessException("不能删除当前登录账号");
+        }
+
+        // 1. 若已绑定微信，先解绑 sys_user
+        Long boundUserId = nurse.getBoundUserId();
+        if (boundUserId != null) {
+            SysUser user = sysUserMapper.selectById(boundUserId);
+            if (user != null) {
+                user.setRole("NONE");
+                user.setBindStatus(0);
+                user.setBindRefId(null);
+                sysUserMapper.updateById(user);
+            }
+        }
+
+        // 2. 清理床位/病患分配关系与排班记录
+        relationMapper.delete(new LambdaQueryWrapper<NursePatientRelation>()
+                .eq(NursePatientRelation::getNurseId, nurseId));
+        nurseScheduleMapper.delete(new LambdaQueryWrapper<NurseSchedule>()
+                .eq(NurseSchedule::getNurseId, nurseId));
+
+        // 3. 清理 RBAC 授权与缓存
+        sysUserRoleMapper.delete(new LambdaQueryWrapper<SysUserRole>()
+                .eq(SysUserRole::getUserType, "NURSE")
+                .eq(SysUserRole::getUserId, nurseId));
+        rbacService.evictUser("NURSE", nurseId);
+
+        // 4. 删除医护主表记录
+        nurseMapper.deleteById(nurseId);
+
+        if (auditService != null) {
+            auditService.success("NURSE_DELETE", "NURSE_USER", String.valueOf(nurseId),
+                    "删除医护档案：" + nurse.getRealName() + "（工号：" + nurse.getJobNumber() + "）");
         }
     }
 

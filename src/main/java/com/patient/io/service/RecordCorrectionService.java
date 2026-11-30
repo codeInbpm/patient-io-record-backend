@@ -1,22 +1,29 @@
 package com.patient.io.service;
 
-import com.patient.io.common.UserContext;
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.patient.io.common.BusinessException;
+import com.patient.io.common.UserContext;
 import com.patient.io.dto.CorrectionRequestDTO;
 import com.patient.io.dto.SymptomAlertDTO;
+import com.patient.io.entity.IntakeRecord;
+import com.patient.io.entity.OutputRecord;
+import com.patient.io.entity.Patient;
+import com.patient.io.entity.RecordCorrectionRequest;
+import com.patient.io.mapper.IntakeRecordMapper;
+import com.patient.io.mapper.OutputRecordMapper;
+import com.patient.io.mapper.PatientMapper;
+import com.patient.io.mapper.RecordCorrectionRequestMapper;
 import com.patient.io.vo.CorrectionRequestVO;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
-import java.sql.Timestamp;
+import java.math.BigDecimal;
 import java.time.LocalDateTime;
-import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
-import java.util.Map;
 import java.util.stream.Collectors;
 
 /**
@@ -30,7 +37,16 @@ import java.util.stream.Collectors;
 public class RecordCorrectionService {
 
     @Autowired
-    private JdbcTemplate jdbcTemplate;
+    private RecordCorrectionRequestMapper correctionRequestMapper;
+
+    @Autowired
+    private IntakeRecordMapper intakeRecordMapper;
+
+    @Autowired
+    private OutputRecordMapper outputRecordMapper;
+
+    @Autowired
+    private PatientMapper patientMapper;
 
     @Autowired
     private FluidRecordService fluidRecordService;
@@ -43,45 +59,65 @@ public class RecordCorrectionService {
      */
     public void submit(CorrectionRequestDTO dto) {
         boolean isIntake = "INTAKE".equals(dto.getCategory());
-        String sql = isIntake
-                ? "SELECT patient_id, amount, item_name, record_time, remark FROM intake_record WHERE id = ?"
-                : "SELECT patient_id, amount, output_type, record_time, remark FROM output_record WHERE id = ?";
 
-        List<Map<String, Object>> rows = jdbcTemplate.queryForList(sql, dto.getRecordId());
-        if (rows.isEmpty()) {
-            throw new BusinessException("这条记录已不存在，可能已被撤销");
+        Long patientId;
+        BigDecimal amount;
+        String itemName;
+        LocalDateTime recordTime;
+        String remark;
+
+        if (isIntake) {
+            IntakeRecord record = intakeRecordMapper.selectById(dto.getRecordId());
+            if (record == null) {
+                throw new BusinessException("这条记录已不存在，可能已被撤销");
+            }
+            patientId = record.getPatientId();
+            amount = record.getAmount();
+            itemName = record.getItemName();
+            recordTime = record.getRecordTime();
+            remark = record.getRemark();
+        } else {
+            OutputRecord record = outputRecordMapper.selectById(dto.getRecordId());
+            if (record == null) {
+                throw new BusinessException("这条记录已不存在，可能已被撤销");
+            }
+            patientId = record.getPatientId();
+            amount = record.getAmount();
+            itemName = record.getOutputType();
+            recordTime = record.getRecordTime();
+            remark = record.getRemark();
         }
-        Map<String, Object> row = rows.get(0);
-        Object pidObj = row.get("patient_id");
-        if (pidObj == null) {
+
+        if (patientId == null) {
             throw new BusinessException("这条记录缺少患者信息");
         }
-        Long patientId = Long.valueOf(String.valueOf(pidObj));
 
         // 患者只能对「自己床位」的记录提请求，避免家属点到别人
-        checkPatientOwner(patientId);
+        checkPatientOwner(patientId, "只能对自己床位的情况反馈");
 
         // 同一条记录已有待处理请求时不重复插入
-        Integer exists = jdbcTemplate.queryForObject(
-                "SELECT COUNT(*) FROM record_correction_request WHERE record_id = ? AND category = ? AND status = 'PENDING'",
-                Integer.class, dto.getRecordId(), dto.getCategory());
+        Long exists = correctionRequestMapper.selectCount(new LambdaQueryWrapper<RecordCorrectionRequest>()
+                .eq(RecordCorrectionRequest::getRecordId, dto.getRecordId())
+                .eq(RecordCorrectionRequest::getCategory, dto.getCategory())
+                .eq(RecordCorrectionRequest::getStatus, "PENDING"));
         if (exists != null && exists > 0) {
             return;
         }
 
-        Object amount = row.get("amount");
-        String itemName = String.valueOf(isIntake ? row.get("item_name") : row.get("output_type"));
-        Object recordTime = row.get("record_time");
-        Object remark = row.get("remark");
-
-        jdbcTemplate.update(
-                "INSERT INTO record_correction_request " +
-                        "(record_id, category, patient_id, amount, item_name, record_time, remark, reason, requester_id, requester_role, status, create_time) " +
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?)",
-                dto.getRecordId(), dto.getCategory(), patientId, amount, itemName, recordTime,
-                remark == null ? "" : String.valueOf(remark),
-                dto.getReason() == null ? "" : dto.getReason(),
-                UserContext.getUserId(), UserContext.getRole(), LocalDateTime.now());
+        RecordCorrectionRequest entity = new RecordCorrectionRequest();
+        entity.setRecordId(dto.getRecordId());
+        entity.setCategory(dto.getCategory());
+        entity.setPatientId(patientId);
+        entity.setAmount(amount);
+        entity.setItemName(itemName);
+        entity.setRecordTime(recordTime);
+        entity.setRemark(remark == null ? "" : remark);
+        entity.setReason(dto.getReason() == null ? "" : dto.getReason());
+        entity.setRequesterId(UserContext.getUserId());
+        entity.setRequesterRole(UserContext.getRole());
+        entity.setStatus("PENDING");
+        entity.setCreateTime(LocalDateTime.now());
+        correctionRequestMapper.insert(entity);
 
         log.info("患者提交记错反馈: recordId={}, category={}, patientId={}, reason={}",
                 dto.getRecordId(), dto.getCategory(), patientId, dto.getReason());
@@ -95,49 +131,48 @@ public class RecordCorrectionService {
      * record_id = 0 不会被流水的状态回传查询命中（那里按真实 record_id 拼 IN）。
      */
     public void reportSymptom(SymptomAlertDTO dto) {
-        checkPatientOwner(dto.getPatientId());
+        checkPatientOwner(dto.getPatientId(), "只能对自己床位的情况反馈");
 
         // 同一患者同一条症状还挂着就不重复插，避免患者连点把护士的列表刷满
-        Integer exists = jdbcTemplate.queryForObject(
-                "SELECT COUNT(*) FROM record_correction_request " +
-                        "WHERE patient_id = ? AND category = 'SYMPTOM' AND status = 'PENDING' AND item_name = ?",
-                Integer.class, dto.getPatientId(), dto.getSymptom());
+        Long exists = correctionRequestMapper.selectCount(new LambdaQueryWrapper<RecordCorrectionRequest>()
+                .eq(RecordCorrectionRequest::getPatientId, dto.getPatientId())
+                .eq(RecordCorrectionRequest::getCategory, "SYMPTOM")
+                .eq(RecordCorrectionRequest::getStatus, "PENDING")
+                .eq(RecordCorrectionRequest::getItemName, dto.getSymptom()));
         if (exists != null && exists > 0) {
             return;
         }
 
-        jdbcTemplate.update(
-                "INSERT INTO record_correction_request " +
-                        "(record_id, category, patient_id, amount, item_name, record_time, remark, reason, " +
-                        "requester_id, requester_role, status, create_time) " +
-                        "VALUES (0, 'SYMPTOM', ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?)",
-                dto.getPatientId(),
-                dto.getAmount(),
-                dto.getSymptom(),
-                LocalDateTime.now(),
-                dto.getRemark(),
-                (dto.getCategory() == null ? "OUTPUT" : dto.getCategory()) + "|" + dto.getSymptom(),
-                UserContext.getUserId(),
-                UserContext.getRole(),
-                LocalDateTime.now());
+        LocalDateTime now = LocalDateTime.now();
+        RecordCorrectionRequest entity = new RecordCorrectionRequest();
+        entity.setRecordId(0L);
+        entity.setCategory("SYMPTOM");
+        entity.setPatientId(dto.getPatientId());
+        entity.setAmount(dto.getAmount());
+        entity.setItemName(dto.getSymptom());
+        entity.setRecordTime(now);
+        entity.setRemark(dto.getRemark());
+        entity.setReason((dto.getCategory() == null ? "OUTPUT" : dto.getCategory()) + "|" + dto.getSymptom());
+        entity.setRequesterId(UserContext.getUserId());
+        entity.setRequesterRole(UserContext.getRole());
+        entity.setStatus("PENDING");
+        entity.setCreateTime(now);
+        correctionRequestMapper.insert(entity);
+
         log.warn("患者上报异常症状: patientId={}, symptom={}", dto.getPatientId(), dto.getSymptom());
     }
 
     /**
      * 患者只能对自己的床位操作，避免家属点到别人的床
      */
-    private void checkPatientOwner(Long patientId) {
+    private void checkPatientOwner(Long patientId, String errorMsg) {
         if (!"PATIENT".equals(UserContext.getRole())) {
             return;
         }
-        List<Map<String, Object>> owner = jdbcTemplate.queryForList(
-                "SELECT bound_user_id FROM patient WHERE id = ?", patientId);
-        Long boundUserId = null;
-        if (!owner.isEmpty() && owner.get(0).get("bound_user_id") != null) {
-            boundUserId = Long.valueOf(String.valueOf(owner.get(0).get("bound_user_id")));
-        }
+        Patient patient = patientMapper.selectById(patientId);
+        Long boundUserId = patient == null ? null : patient.getBoundUserId();
         if (boundUserId == null || !boundUserId.equals(UserContext.getUserId())) {
-            throw new BusinessException(403, "只能对自己床位的情况反馈");
+            throw new BusinessException(403, errorMsg);
         }
     }
 
@@ -145,25 +180,7 @@ public class RecordCorrectionService {
      * 待核对列表（护士端）
      */
     public List<CorrectionRequestVO> listPending(Long wardId, String status) {
-        StringBuilder sql = new StringBuilder(
-                "SELECT r.id, r.record_id, r.category, r.patient_id, r.amount, r.item_name, " +
-                        "r.record_time, r.remark, r.reason, r.status, r.create_time, r.handle_time, " +
-                        "p.patient_name, p.bed_no " +
-                        "FROM record_correction_request r LEFT JOIN patient p ON r.patient_id = p.id " +
-                        "WHERE 1 = 1 ");
-        List<Object> args = new ArrayList<>();
-
-        if (status != null && !status.isEmpty()) {
-            sql.append("AND r.status = ? ");
-            args.add(status);
-        }
-        if (wardId != null) {
-            sql.append("AND p.ward_id = ? ");
-            args.add(wardId);
-        }
-        sql.append("ORDER BY r.create_time DESC LIMIT 50");
-
-        return jdbcTemplate.query(sql.toString(), CORRECTION_ROW, args.toArray());
+        return correctionRequestMapper.selectPendingList(wardId, status);
     }
 
     /**
@@ -172,22 +189,22 @@ public class RecordCorrectionService {
      */
     @Transactional(rollbackFor = Exception.class)
     public void reject(Long id) {
-        List<Map<String, Object>> rows = jdbcTemplate.queryForList(
-                "SELECT record_id, category, status FROM record_correction_request WHERE id = ?", id);
-        if (rows.isEmpty()) {
+        RecordCorrectionRequest req = correctionRequestMapper.selectById(id);
+        if (req == null) {
             throw new BusinessException("这条反馈不存在");
         }
-        Map<String, Object> row = rows.get(0);
-        if (!"PENDING".equals(String.valueOf(row.get("status")))) {
+        if (!"PENDING".equals(req.getStatus())) {
             throw new BusinessException("这条反馈已经处理过了");
         }
-        Long recordId = Long.valueOf(String.valueOf(row.get("record_id")));
-        String category = String.valueOf(row.get("category"));
+        Long recordId = req.getRecordId();
+        String category = req.getCategory();
 
         // 必须先改成 REJECTED 再删记录：删除会自动把 PENDING 收口成 HANDLED，顺序反了状态就错了
-        jdbcTemplate.update(
-                "UPDATE record_correction_request SET status = 'REJECTED', handler_id = ?, handle_time = ? WHERE id = ?",
-                UserContext.getUserId(), LocalDateTime.now(), id);
+        correctionRequestMapper.update(null, new LambdaUpdateWrapper<RecordCorrectionRequest>()
+                .set(RecordCorrectionRequest::getStatus, "REJECTED")
+                .set(RecordCorrectionRequest::getHandlerId, UserContext.getUserId())
+                .set(RecordCorrectionRequest::getHandleTime, LocalDateTime.now())
+                .eq(RecordCorrectionRequest::getId, id));
 
         String reason = "护士驳回：患者反馈记错，待重新记录（反馈单号 " + id + "）";
         if ("INTAKE".equals(category)) {
@@ -208,76 +225,43 @@ public class RecordCorrectionService {
         if (userId == null) {
             return Collections.emptyList();
         }
-        List<Long> patientIds = jdbcTemplate.queryForList(
-                "SELECT id FROM patient WHERE bound_user_id = ?", Long.class, userId);
-        if (patientIds.isEmpty()) {
+        List<Patient> patients = patientMapper.selectList(new LambdaQueryWrapper<Patient>()
+                .select(Patient::getId)
+                .eq(Patient::getBoundUserId, userId));
+        if (patients.isEmpty()) {
             return Collections.emptyList();
         }
-        String placeholders = patientIds.stream().map(p -> "?").collect(Collectors.joining(","));
-        String sql = "SELECT r.id, r.record_id, r.category, r.patient_id, r.amount, r.item_name, " +
-                "r.record_time, r.remark, r.reason, r.status, r.create_time, r.handle_time, " +
-                "p.patient_name, p.bed_no " +
-                "FROM record_correction_request r LEFT JOIN patient p ON r.patient_id = p.id " +
-                "WHERE r.status = 'REJECTED' AND r.patient_id IN (" + placeholders + ") " +
-                "ORDER BY r.handle_time DESC LIMIT 20";
-        return jdbcTemplate.query(sql, CORRECTION_ROW, patientIds.toArray());
+        List<Long> patientIds = patients.stream()
+                .map(Patient::getId)
+                .collect(Collectors.toList());
+        return correctionRequestMapper.selectRejectedByPatientIds(patientIds);
     }
 
     /**
      * 患者按驳回要求重新记完后，把这条从「待重记」里去掉
      */
     public void markReRecorded(Long id) {
-        List<Map<String, Object>> rows = jdbcTemplate.queryForList(
-                "SELECT patient_id, status FROM record_correction_request WHERE id = ?", id);
-        if (rows.isEmpty()) {
+        RecordCorrectionRequest req = correctionRequestMapper.selectById(id);
+        if (req == null) {
             throw new BusinessException("这条反馈不存在");
         }
-        Map<String, Object> row = rows.get(0);
-        if ("PATIENT".equals(UserContext.getRole())) {
-            Long patientId = Long.valueOf(String.valueOf(row.get("patient_id")));
-            List<Map<String, Object>> owner = jdbcTemplate.queryForList(
-                    "SELECT bound_user_id FROM patient WHERE id = ?", patientId);
-            Long boundUserId = null;
-            if (!owner.isEmpty() && owner.get(0).get("bound_user_id") != null) {
-                boundUserId = Long.valueOf(String.valueOf(owner.get(0).get("bound_user_id")));
-            }
-            if (boundUserId == null || !boundUserId.equals(UserContext.getUserId())) {
-                throw new BusinessException(403, "只能处理自己床位的记录");
-            }
-        }
-        jdbcTemplate.update(
-                "UPDATE record_correction_request SET status = 'RECORDED', handle_time = ? WHERE id = ? AND status = 'REJECTED'",
-                LocalDateTime.now(), id);
-    }
+        checkPatientOwner(req.getPatientId(), "只能处理自己床位的记录");
 
-    private static final org.springframework.jdbc.core.RowMapper<CorrectionRequestVO> CORRECTION_ROW = (rs, i) -> {
-        CorrectionRequestVO vo = new CorrectionRequestVO();
-        vo.setId(rs.getLong("id"));
-        vo.setRecordId(rs.getLong("record_id"));
-        vo.setCategory(rs.getString("category"));
-        vo.setPatientId(rs.getLong("patient_id"));
-        vo.setAmount(rs.getBigDecimal("amount"));
-        vo.setItemName(rs.getString("item_name"));
-        Timestamp rt = rs.getTimestamp("record_time");
-        vo.setRecordTime(rt == null ? null : rt.toLocalDateTime());
-        vo.setRemark(rs.getString("remark"));
-        vo.setReason(rs.getString("reason"));
-        vo.setStatus(rs.getString("status"));
-        Timestamp ct = rs.getTimestamp("create_time");
-        vo.setCreateTime(ct == null ? null : ct.toLocalDateTime());
-        Timestamp ht = rs.getTimestamp("handle_time");
-        vo.setHandleTime(ht == null ? null : ht.toLocalDateTime());
-        vo.setPatientName(rs.getString("patient_name"));
-        vo.setBedNo(rs.getString("bed_no"));
-        return vo;
-    };
+        correctionRequestMapper.update(null, new LambdaUpdateWrapper<RecordCorrectionRequest>()
+                .set(RecordCorrectionRequest::getStatus, "RECORDED")
+                .set(RecordCorrectionRequest::getHandleTime, LocalDateTime.now())
+                .eq(RecordCorrectionRequest::getId, id)
+                .eq(RecordCorrectionRequest::getStatus, "REJECTED"));
+    }
 
     /**
      * 护士处理完（改了或确认无误）后标记已处理
      */
     public void markHandled(Long id) {
-        jdbcTemplate.update(
-                "UPDATE record_correction_request SET status = 'HANDLED', handler_id = ?, handle_time = ? WHERE id = ?",
-                UserContext.getUserId(), LocalDateTime.now(), id);
+        correctionRequestMapper.update(null, new LambdaUpdateWrapper<RecordCorrectionRequest>()
+                .set(RecordCorrectionRequest::getStatus, "HANDLED")
+                .set(RecordCorrectionRequest::getHandlerId, UserContext.getUserId())
+                .set(RecordCorrectionRequest::getHandleTime, LocalDateTime.now())
+                .eq(RecordCorrectionRequest::getId, id));
     }
 }

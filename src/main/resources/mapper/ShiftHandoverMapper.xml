@@ -1,0 +1,91 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.patient.io.mapper.ShiftHandoverMapper">
+
+    <sql id="handoverBaseSelect">
+        SELECT h.id,
+               h.ward_id,
+               w.ward_name,
+               h.shift_date,
+               h.shift_type,
+               h.status,
+               h.memo,
+               h.report_text,
+               h.stats_json,
+               h.patient_count,
+               h.submit_by,
+               h.submit_by_name,
+               h.submit_time,
+               h.receiver_id,
+               h.receiver_name,
+               h.receive_time,
+               h.signature_url,
+               h.target_receiver_ids,
+               h.target_receiver_names,
+               h.handover_bed_count,
+               h.handover_bed_nos,
+               h.create_time,
+               h.update_time
+        FROM shift_handover h
+        LEFT JOIN ward w ON h.ward_id = w.id
+    </sql>
+
+    <select id="selectDetailById" resultType="com.patient.io.vo.ShiftHandoverVO">
+        <include refid="handoverBaseSelect"/>
+        WHERE h.id = #{id}
+        LIMIT 1
+    </select>
+
+    <select id="selectCurrent" resultType="com.patient.io.vo.ShiftHandoverVO">
+        <include refid="handoverBaseSelect"/>
+        WHERE h.ward_id = #{wardId}
+          AND h.shift_date = #{shiftDate}
+          AND h.shift_type = #{shiftType}
+        ORDER BY h.id DESC
+        LIMIT 1
+    </select>
+
+    <select id="selectPendingForNurse" resultType="com.patient.io.vo.ShiftHandoverVO">
+        <include refid="handoverBaseSelect"/>
+        WHERE h.status IN ('SUBMITTED', 'CONFIRMED')
+          AND h.shift_date &gt;= #{fromDate}
+        <if test="hospitalId != null">
+            AND h.hospital_id = #{hospitalId}
+        </if>
+        <if test="wardId != null">
+            AND h.ward_id = #{wardId}
+        </if>
+        ORDER BY CASE WHEN h.status = 'SUBMITTED' THEN 0 ELSE 1 END,
+                 h.shift_date DESC,
+                 h.submit_time DESC
+        LIMIT 50
+    </select>
+
+    <sql id="historyWhere">
+        <where>
+            <if test="hospitalId != null">
+                AND h.hospital_id = #{hospitalId}
+            </if>
+            <if test="wardId != null">
+                AND h.ward_id = #{wardId}
+            </if>
+            <if test="status != null and status != ''">
+                AND h.status = #{status}
+            </if>
+        </where>
+    </sql>
+
+    <select id="countHistory" resultType="long">
+        SELECT COUNT(*)
+        FROM shift_handover h
+        <include refid="historyWhere"/>
+    </select>
+
+    <select id="selectHistoryPage" resultType="com.patient.io.vo.ShiftHandoverVO">
+        <include refid="handoverBaseSelect"/>
+        <include refid="historyWhere"/>
+        ORDER BY h.shift_date DESC, COALESCE(h.submit_time, h.create_time) DESC, h.id DESC
+        LIMIT #{offset}, #{limit}
+    </select>
+
+</mapper>

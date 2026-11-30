@@ -63,6 +63,15 @@ public class NurseController {
     }
 
     /**
+     * 删除医护档案（同步清理床位分配、排班与 RBAC 授权）
+     */
+    @DeleteMapping("/{id}")
+    public Result<Void> deleteNurse(@PathVariable("id") Long id) {
+        nurseService.deleteNurse(id);
+        return Result.success();
+    }
+
+    /**
      * 获取指定病房下某护士的床位分配情况
      */
     @GetMapping("/{id}/assignments")

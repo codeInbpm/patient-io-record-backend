@@ -1,0 +1,87 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.patient.io.mapper.NurseScheduleMapper">
+
+    <select id="selectWeekScheduleCells" resultType="java.util.LinkedHashMap">
+        SELECT s.id,
+               s.nurse_id,
+               s.schedule_date,
+               s.shift_code,
+               s.duty_group_id,
+               s.duty_group_name,
+               s.bed_range,
+               s.is_leader,
+               s.is_backup,
+               s.remark,
+               d.shift_name,
+               d.short_name,
+               d.color,
+               d.is_work_shift,
+               d.time_desc
+        FROM nurse_schedule s
+        LEFT JOIN shift_definition d ON d.shift_code = s.shift_code AND d.hospital_id = 0
+        WHERE s.ward_id = #{wardId}
+          AND s.schedule_date BETWEEN #{startDate} AND #{endDate}
+    </select>
+
+    <insert id="insertIgnoreSchedule">
+        INSERT IGNORE INTO nurse_schedule (
+            hospital_id, ward_id, nurse_id, schedule_date, shift_code,
+            duty_group_id, duty_group_name, bed_range, is_leader, is_backup, remark, created_by, updated_by
+        ) VALUES (
+            #{hospitalId}, #{wardId}, #{nurseId}, #{scheduleDate}, #{shiftCode},
+            #{dutyGroupId}, #{dutyGroupName}, #{bedRange}, #{isLeader}, #{isBackup}, #{remark}, #{createdBy}, #{updatedBy}
+        )
+    </insert>
+
+    <select id="selectDutyRowsForBedSync" resultType="java.util.LinkedHashMap">
+        SELECT s.nurse_id,
+               s.shift_code,
+               s.duty_group_id,
+               s.duty_group_name,
+               s.bed_range,
+               g.bed_start,
+               g.bed_end,
+               d.is_work_shift
+        FROM nurse_schedule s
+        LEFT JOIN ward_duty_group g ON g.id = s.duty_group_id
+        LEFT JOIN shift_definition d ON d.shift_code = s.shift_code AND d.hospital_id = 0
+        WHERE s.ward_id = #{wardId}
+          AND s.schedule_date = #{scheduleDate}
+    </select>
+
+    <insert id="upsertNursePatientRelation">
+        INSERT INTO nurse_patient_relation (
+            hospital_id, nurse_id, ward_id, patient_id, bed_id, assign_by
+        ) VALUES (
+            #{hospitalId}, #{nurseId}, #{wardId}, #{patientId}, #{bedId}, #{assignBy}
+        )
+        ON DUPLICATE KEY UPDATE
+            patient_id = VALUES(patient_id),
+            assign_by = VALUES(assign_by)
+    </insert>
+
+    <select id="selectDutyNurses" resultType="java.util.LinkedHashMap">
+        SELECT s.nurse_id,
+               n.real_name,
+               n.job_number,
+               n.role,
+               s.shift_code,
+               d.shift_name,
+               s.duty_group_name,
+               s.bed_range,
+               s.is_leader,
+               s.remark
+        FROM nurse_schedule s
+        JOIN nurse n ON n.id = s.nurse_id
+        LEFT JOIN shift_definition d ON d.shift_code = s.shift_code AND d.hospital_id = 0
+        WHERE s.ward_id = #{wardId}
+          AND s.schedule_date = #{scheduleDate}
+          AND s.shift_code IN
+          <foreach collection="shiftCodes" item="code" open="(" separator="," close=")">
+              #{code}
+          </foreach>
+        ORDER BY s.is_leader DESC, s.duty_group_id ASC, n.id ASC
+    </select>
+
+</mapper>

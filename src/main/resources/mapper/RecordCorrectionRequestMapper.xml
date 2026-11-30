@@ -1,0 +1,201 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.patient.io.mapper.RecordCorrectionRequestMapper">
+
+    <select id="selectPendingList" resultType="com.patient.io.vo.CorrectionRequestVO">
+        SELECT r.id,
+               r.record_id,
+               r.category,
+               r.patient_id,
+               r.amount,
+               r.item_name,
+               r.record_time,
+               r.remark,
+               r.reason,
+               r.status,
+               r.create_time,
+               r.handle_time,
+               p.patient_name,
+               p.bed_no
+        FROM record_correction_request r
+        LEFT JOIN patient p ON r.patient_id = p.id
+        <where>
+            <if test="status != null and status != ''">
+                AND r.status = #{status}
+            </if>
+            <if test="wardId != null">
+                AND p.ward_id = #{wardId}
+            </if>
+        </where>
+        ORDER BY r.create_time DESC
+        LIMIT 50
+    </select>
+
+    <select id="selectRejectedByPatientIds" resultType="com.patient.io.vo.CorrectionRequestVO">
+        SELECT r.id,
+               r.record_id,
+               r.category,
+               r.patient_id,
+               r.amount,
+               r.item_name,
+               r.record_time,
+               r.remark,
+               r.reason,
+               r.status,
+               r.create_time,
+               r.handle_time,
+               p.patient_name,
+               p.bed_no
+        FROM record_correction_request r
+        LEFT JOIN patient p ON r.patient_id = p.id
+        WHERE r.status = 'REJECTED'
+          AND r.patient_id IN
+          <foreach collection="patientIds" item="pid" open="(" separator="," close=")">
+              #{pid}
+          </foreach>
+        ORDER BY r.handle_time DESC
+        LIMIT 20
+    </select>
+
+    <sql id="feedbackBaseSelect">
+        SELECT r.id,
+               r.record_id,
+               r.category,
+               r.patient_id,
+               r.amount,
+               r.item_name,
+               r.record_time,
+               r.remark,
+               r.reason,
+               r.status,
+               r.create_time,
+               r.handle_time,
+               r.level,
+               r.source,
+               r.handle_action,
+               r.handle_note,
+               r.handler_name,
+               r.corrected_amount,
+               r.defer_until,
+               r.sync_status,
+               CASE
+                   WHEN r.requester_role = 'PATIENT' THEN '家属端'
+                   WHEN r.requester_role IN ('NURSE', 'HEAD_NURSE') THEN '护士端'
+                   ELSE '小程序端'
+               END AS reporter,
+               p.patient_name,
+               p.bed_no,
+               p.ward_id,
+               p.hospital_no,
+               w.ward_name
+    </sql>
+
+    <sql id="feedbackBaseFrom">
+        FROM record_correction_request r
+        LEFT JOIN patient p ON r.patient_id = p.id
+        LEFT JOIN ward w ON p.ward_id = w.id
+    </sql>
+
+    <sql id="feedbackFilters">
+        <where>
+            <if test="hospitalId != null">
+                AND p.hospital_id = #{hospitalId}
+            </if>
+            <if test="wardId != null">
+                AND p.ward_id = #{wardId}
+            </if>
+            <if test="category != null and category != '' and category != 'ALL'">
+                <choose>
+                    <when test="category == 'CORRECTION'">
+                        AND r.category IN ('INTAKE', 'OUTPUT')
+                    </when>
+                    <otherwise>
+                        AND r.category = #{category}
+                    </otherwise>
+                </choose>
+            </if>
+            <if test="status == 'PENDING'">
+                AND r.status = 'PENDING'
+            </if>
+            <if test="status == 'DONE'">
+                AND r.status IN ('HANDLED', 'REJECTED', 'RECORDED')
+            </if>
+            <if test="keyword != null and keyword != ''">
+                AND (
+                    p.patient_name LIKE CONCAT('%', #{keyword}, '%')
+                    OR p.bed_no LIKE CONCAT('%', #{keyword}, '%')
+                    OR p.hospital_no LIKE CONCAT('%', #{keyword}, '%')
+                    OR r.item_name LIKE CONCAT('%', #{keyword}, '%')
+                )
+            </if>
+        </where>
+    </sql>
+
+    <select id="countFeedback" resultType="long">
+        SELECT COUNT(*)
+        <include refid="feedbackBaseFrom"/>
+        <include refid="feedbackFilters"/>
+    </select>
+
+    <select id="selectFeedbackPage" resultType="com.patient.io.vo.FeedbackItemVO">
+        <include refid="feedbackBaseSelect"/>
+        <include refid="feedbackBaseFrom"/>
+        <include refid="feedbackFilters"/>
+        ORDER BY CASE WHEN r.status = 'PENDING' THEN 0 ELSE 1 END,
+                 CASE WHEN r.status = 'PENDING' THEN r.create_time END ASC,
+                 r.handle_time DESC
+        LIMIT #{offset}, #{limit}
+    </select>
+
+    <select id="selectFeedbackDetail" resultType="com.patient.io.vo.FeedbackItemVO">
+        <include refid="feedbackBaseSelect"/>
+        <include refid="feedbackBaseFrom"/>
+        WHERE r.id = #{id}
+        LIMIT 1
+    </select>
+
+    <select id="selectPendingSummary" resultType="java.util.LinkedHashMap">
+        SELECT COUNT(*) AS pending_total,
+               SUM(CASE WHEN r.category = 'SYMPTOM' THEN 1 ELSE 0 END) AS symptom,
+               SUM(CASE WHEN r.category IN ('INTAKE', 'OUTPUT') THEN 1 ELSE 0 END) AS correction,
+               SUM(CASE WHEN r.category = 'FAMILY' THEN 1 ELSE 0 END) AS family,
+               SUM(CASE
+                       WHEN r.category = 'SYMPTOM' AND r.create_time &lt; #{symptomDeadline} THEN 1
+                       WHEN r.category = 'FAMILY' AND r.create_time &lt; #{familyDeadline} THEN 1
+                       WHEN r.category IN ('INTAKE', 'OUTPUT') AND r.create_time &lt; #{correctionDeadline} THEN 1
+                       ELSE 0
+                   END) AS overdue
+        FROM record_correction_request r
+        LEFT JOIN patient p ON r.patient_id = p.id
+        WHERE r.status = 'PENDING'
+        <if test="hospitalId != null">
+            AND p.hospital_id = #{hospitalId}
+        </if>
+        <if test="wardId != null">
+            AND p.ward_id = #{wardId}
+        </if>
+    </select>
+
+    <select id="selectHandledTodaySummary" resultType="java.util.LinkedHashMap">
+        SELECT COUNT(*) AS handled_today,
+               AVG(TIMESTAMPDIFF(MINUTE, r.create_time, r.handle_time)) AS avg_minutes
+        FROM record_correction_request r
+        LEFT JOIN patient p ON r.patient_id = p.id
+        WHERE r.handle_time &gt;= #{todayStart}
+          AND r.status &lt;&gt; 'PENDING'
+        <if test="hospitalId != null">
+            AND p.hospital_id = #{hospitalId}
+        </if>
+        <if test="wardId != null">
+            AND p.ward_id = #{wardId}
+        </if>
+    </select>
+
+    <update id="backfillWard">
+        UPDATE record_correction_request r
+        JOIN patient p ON r.patient_id = p.id
+        SET r.ward_id = p.ward_id
+        WHERE r.ward_id IS NULL
+    </update>
+
+</mapper>

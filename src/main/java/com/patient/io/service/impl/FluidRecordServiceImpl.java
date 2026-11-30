@@ -2,6 +2,7 @@ package com.patient.io.service.impl;
 
 import cn.hutool.core.util.StrUtil;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.patient.io.common.BusinessException;
 import com.patient.io.common.SimpleExcelExporter;
 import com.patient.io.common.UserContext;
@@ -14,7 +15,6 @@ import com.patient.io.service.FluidRecordService;
 import com.patient.io.vo.*;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -61,7 +61,7 @@ public class FluidRecordServiceImpl implements FluidRecordService {
     private com.patient.io.service.WechatNoticeService wechatNoticeService;
 
     @Autowired
-    private JdbcTemplate jdbcTemplate;
+    private RecordCorrectionRequestMapper recordCorrectionRequestMapper;
 
     private static final DateTimeFormatter TIME_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm");
 
@@ -73,14 +73,19 @@ public class FluidRecordServiceImpl implements FluidRecordService {
         if (recordIds == null || recordIds.isEmpty()) {
             return Collections.emptyMap();
         }
-        String placeholders = recordIds.stream().map(id -> "?").collect(Collectors.joining(","));
-        String sql = "SELECT id, record_id, category, status FROM record_correction_request " +
-                "WHERE record_id IN (" + placeholders + ") ORDER BY id ASC";
+        List<RecordCorrectionRequest> list = recordCorrectionRequestMapper.selectList(
+                new LambdaQueryWrapper<RecordCorrectionRequest>()
+                        .select(RecordCorrectionRequest::getId,
+                                RecordCorrectionRequest::getRecordId,
+                                RecordCorrectionRequest::getCategory,
+                                RecordCorrectionRequest::getStatus)
+                        .in(RecordCorrectionRequest::getRecordId, recordIds)
+                        .orderByAsc(RecordCorrectionRequest::getId));
         Map<String, CorrectionState> statusMap = new HashMap<>();
-        jdbcTemplate.query(sql, rs -> {
-            statusMap.put(rs.getLong("record_id") + ":" + rs.getString("category"),
-                    new CorrectionState(rs.getLong("id"), rs.getString("status")));
-        }, recordIds.toArray());
+        for (RecordCorrectionRequest item : list) {
+            statusMap.put(item.getRecordId() + ":" + item.getCategory(),
+                    new CorrectionState(item.getId(), item.getStatus()));
+        }
         return statusMap;
     }
 
@@ -104,10 +109,13 @@ public class FluidRecordServiceImpl implements FluidRecordService {
             return;
         }
         try {
-            jdbcTemplate.update(
-                    "UPDATE record_correction_request SET status = 'HANDLED', handler_id = ?, handle_time = ? " +
-                            "WHERE record_id = ? AND category = ? AND status = 'PENDING'",
-                    UserContext.getUserId(), LocalDateTime.now(), recordId, category);
+            recordCorrectionRequestMapper.update(null, new LambdaUpdateWrapper<RecordCorrectionRequest>()
+                    .set(RecordCorrectionRequest::getStatus, "HANDLED")
+                    .set(RecordCorrectionRequest::getHandlerId, UserContext.getUserId())
+                    .set(RecordCorrectionRequest::getHandleTime, LocalDateTime.now())
+                    .eq(RecordCorrectionRequest::getRecordId, recordId)
+                    .eq(RecordCorrectionRequest::getCategory, category)
+                    .eq(RecordCorrectionRequest::getStatus, "PENDING"));
         } catch (Exception e) {
             // 核对单收口失败不能影响记录本身的增删
             log.warn("关闭待核对请求失败: recordId={}, category={}", recordId, category, e);

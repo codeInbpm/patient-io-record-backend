@@ -3,20 +3,35 @@ package com.patient.io.service;
 import com.alibaba.fastjson2.JSON;
 import com.alibaba.fastjson2.JSONArray;
 import com.alibaba.fastjson2.JSONObject;
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.patient.io.common.BusinessException;
 import com.patient.io.common.TenantContext;
 import com.patient.io.common.UserContext;
 import com.patient.io.dto.BedHandoverDtos;
 import com.patient.io.dto.HandoverSaveDTO;
+import com.patient.io.entity.DailySummary;
+import com.patient.io.entity.InfusionRecord;
+import com.patient.io.entity.Nurse;
+import com.patient.io.entity.Patient;
+import com.patient.io.entity.ShiftHandoverSpecial;
+import com.patient.io.entity.SysAdminUser;
+import com.patient.io.entity.WardBedHandoverNote;
+import com.patient.io.mapper.DailySummaryMapper;
+import com.patient.io.mapper.InfusionRecordMapper;
+import com.patient.io.mapper.NurseMapper;
+import com.patient.io.mapper.PatientMapper;
+import com.patient.io.mapper.ShiftHandoverSpecialMapper;
+import com.patient.io.mapper.SysAdminUserMapper;
+import com.patient.io.mapper.WardBedHandoverNoteMapper;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
-import java.sql.Date;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.*;
+import java.util.function.Function;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -43,23 +58,51 @@ public class BedHandoverService {
             "未解大便", "观察引流液颜色性状", "观察黑便/呕血", "明日拟出院", "高危防跌倒"
     );
 
-    private static final String[][] PIPE_COLUMNS = {
-            {"pipe_level1_json", "I级护理"},
-            {"pipe_monitor_json", "心电监护"},
-            {"pipe_maint_fluid_json", "维持液"},
-            {"pipe_ivg_json", "IVG"},
-            {"pipe_picc_json", "PICC"},
-            {"pipe_cvc_json", "CVC"},
-            {"pipe_port_json", "PORT输液港"},
-            {"pipe_nasobiliary_json", "鼻胆管"},
-            {"pipe_gastro_decomp_json", "胃肠减压"},
-            {"pipe_catheter_json", "导尿管"},
-            {"pipe_abdom_drain_json", "腹腔引流管"},
-            {"pipe_other_json", "其他导管"}
-    };
+    private static class PipeField {
+        final Function<ShiftHandoverSpecial, String> getter;
+        final String label;
+
+        PipeField(Function<ShiftHandoverSpecial, String> getter, String label) {
+            this.getter = getter;
+            this.label = label;
+        }
+    }
+
+    private static final List<PipeField> PIPE_FIELDS = Arrays.asList(
+            new PipeField(ShiftHandoverSpecial::getPipeLevel1Json, "I级护理"),
+            new PipeField(ShiftHandoverSpecial::getPipeMonitorJson, "心电监护"),
+            new PipeField(ShiftHandoverSpecial::getPipeMaintFluidJson, "维持液"),
+            new PipeField(ShiftHandoverSpecial::getPipeIvgJson, "IVG"),
+            new PipeField(ShiftHandoverSpecial::getPipePiccJson, "PICC"),
+            new PipeField(ShiftHandoverSpecial::getPipeCvcJson, "CVC"),
+            new PipeField(ShiftHandoverSpecial::getPipePortJson, "PORT输液港"),
+            new PipeField(ShiftHandoverSpecial::getPipeNasobiliaryJson, "鼻胆管"),
+            new PipeField(ShiftHandoverSpecial::getPipeGastroDecompJson, "胃肠减压"),
+            new PipeField(ShiftHandoverSpecial::getPipeCatheterJson, "导尿管"),
+            new PipeField(ShiftHandoverSpecial::getPipeAbdomDrainJson, "腹腔引流管"),
+            new PipeField(ShiftHandoverSpecial::getPipeOtherJson, "其他导管")
+    );
 
     @Autowired
-    private JdbcTemplate jdbcTemplate;
+    private PatientMapper patientMapper;
+
+    @Autowired
+    private ShiftHandoverSpecialMapper shiftHandoverSpecialMapper;
+
+    @Autowired
+    private InfusionRecordMapper infusionRecordMapper;
+
+    @Autowired
+    private DailySummaryMapper dailySummaryMapper;
+
+    @Autowired
+    private WardBedHandoverNoteMapper noteMapper;
+
+    @Autowired
+    private SysAdminUserMapper adminUserMapper;
+
+    @Autowired
+    private NurseMapper nurseMapper;
 
     @Autowired
     private ScheduleService scheduleService;
@@ -92,12 +135,10 @@ public class BedHandoverService {
         }
 
         // 2. 查询该病区所有在院患者（按床号数字升序）
-        List<Map<String, Object>> patientRows = jdbcTemplate.queryForList(
-                "SELECT id, bed_id, bed_no, patient_name, hospital_no, gender, age, " +
-                        "nursing_level, need_io_record, drainage_tubes, admission_date, diagnosis, admission_type " +
-                        "FROM patient WHERE ward_id = ? AND status = 1 AND is_deleted = 0",
-                wardId);
-        patientRows.sort(Comparator.comparingInt(r -> extractBedNum(String.valueOf(r.get("bed_no")))));
+        List<Patient> patientRows = patientMapper.selectList(new LambdaQueryWrapper<Patient>()
+                .eq(Patient::getWardId, wardId)
+                .eq(Patient::getStatus, 1));
+        patientRows.sort(Comparator.comparingInt(p -> extractBedNum(p.getBedNo())));
 
         // 3. 查询当天图5《每日特殊交接班登记簿》记录，按 patientId / bedNo 实时聚合
         Map<String, List<String>> specialBaseMap = new HashMap<>();   // 右侧12项导管/巡视 -> 黑字底稿
@@ -105,93 +146,87 @@ public class BedHandoverService {
         String specialCasesText = "";
         Long specialRecordId = null;
 
-        List<Map<String, Object>> specialRows = jdbcTemplate.queryForList(
-                "SELECT * FROM shift_handover_special WHERE ward_id = ? AND handover_date = ? ORDER BY id DESC LIMIT 1",
-                wardId, Date.valueOf(date));
-        if (!specialRows.isEmpty()) {
-            Map<String, Object> sp = specialRows.get(0);
-            specialRecordId = toLong(sp.get("id"));
-            specialCasesText = sp.get("special_cases") == null ? "" : String.valueOf(sp.get("special_cases"));
+        ShiftHandoverSpecial sp = shiftHandoverSpecialMapper.selectOne(new LambdaQueryWrapper<ShiftHandoverSpecial>()
+                .eq(ShiftHandoverSpecial::getWardId, wardId)
+                .eq(ShiftHandoverSpecial::getHandoverDate, date)
+                .orderByDesc(ShiftHandoverSpecial::getId)
+                .last("LIMIT 1"));
+        if (sp != null) {
+            specialRecordId = sp.getId();
+            specialCasesText = sp.getSpecialCases() == null ? "" : sp.getSpecialCases();
 
             // 右侧 12 项导管/巡视
-            for (String[] col : PIPE_COLUMNS) {
-                JSONArray arr = parseArray(sp.get(col[0]));
+            for (PipeField field : PIPE_FIELDS) {
+                JSONArray arr = parseArray(field.getter.apply(sp));
                 for (int i = 0; i < arr.size(); i++) {
                     JSONObject obj = arr.getJSONObject(i);
                     if (obj == null) continue;
                     String key = patientKey(obj.get("patientId"), obj.getString("bedNo"));
                     String extra = joinNonBlank(obj.getString("time"), obj.getString("drug"));
-                    String tag = extra.isEmpty() ? col[1] : (col[1] + "(" + extra + ")");
+                    String tag = extra.isEmpty() ? field.label : (field.label + "(" + extra + ")");
                     specialBaseMap.computeIfAbsent(key, k -> new ArrayList<>()).add(tag);
                 }
             }
             // 左侧 6 项结构化特殊关注
-            collectSpecialAlert(sp.get("leave_hospital_json"), "请假", specialAlertMap, o -> "请假离院");
-            collectSpecialAlert(sp.get("laxative_json"), "泻药", specialAlertMap,
+            collectSpecialAlert(sp.getLeaveHospitalJson(), "请假", specialAlertMap, o -> "请假离院");
+            collectSpecialAlert(sp.getLaxativeJson(), "泻药", specialAlertMap,
                     o -> "泻药: " + joinNonBlank(o.getString("time"), o.getString("name")));
-            collectSpecialAlert(sp.get("temperature_abnormal_json"), "体温", specialAlertMap,
+            collectSpecialAlert(sp.getTemperatureAbnormalJson(), "体温", specialAlertMap,
                     o -> "体温 " + safeStr(o.get("val")) + "℃");
-            collectSpecialAlert(sp.get("blood_sugar_json"), "血糖", specialAlertMap,
+            collectSpecialAlert(sp.getBloodSugarJson(), "血糖", specialAlertMap,
                     o -> "血糖 " + joinNonBlank(o.getString("type"), safeStr(o.get("val"))));
-            collectSpecialAlert(sp.get("blood_pressure_json"), "血压", specialAlertMap,
+            collectSpecialAlert(sp.getBloodPressureJson(), "血压", specialAlertMap,
                     o -> "血压 " + safeStr(o.get("val")) + " mmHg");
-            collectSpecialAlert(sp.get("urine_volume_json"), "尿量", specialAlertMap,
+            collectSpecialAlert(sp.getUrineVolumeJson(), "尿量", specialAlertMap,
                     o -> "尿量关注 " + safeStr(o.get("val")) + "ml");
         }
 
         // 4. 查询实时在滴补液
-        List<Map<String, Object>> infusingRows = jdbcTemplate.queryForList(
-                "SELECT patient_id, capacity, usage_type, estimated_end_time FROM infusion_record " +
-                        "WHERE ward_id = ? AND status = 'INFUSING' AND is_deleted = 0",
-                wardId);
+        List<InfusionRecord> infusingRows = infusionRecordMapper.selectList(new LambdaQueryWrapper<InfusionRecord>()
+                .eq(InfusionRecord::getWardId, wardId)
+                .eq(InfusionRecord::getStatus, "INFUSING"));
         Map<Long, List<String>> infusingMap = new HashMap<>();
-        for (Map<String, Object> inf : infusingRows) {
-            Long pid = toLong(inf.get("patient_id"));
-            String desc = "在滴 " + inf.get("capacity") + "ml(" + safeStr(inf.get("usage_type")) + ")";
+        for (InfusionRecord inf : infusingRows) {
+            Long pid = inf.getPatientId();
+            String desc = "在滴 " + inf.getCapacity() + "ml(" + safeStr(inf.getUsageType()) + ")";
             infusingMap.computeIfAbsent(pid, k -> new ArrayList<>()).add(desc);
         }
 
         // 5. 查询当日出入量异常汇总
-        List<Map<String, Object>> abnRows = jdbcTemplate.queryForList(
-                "SELECT patient_id, total_intake, total_output, net_balance FROM daily_summary " +
-                        "WHERE ward_id = ? AND record_date = ? AND is_abnormal = 1",
-                wardId, Date.valueOf(date));
+        List<DailySummary> abnRows = dailySummaryMapper.selectList(new LambdaQueryWrapper<DailySummary>()
+                .eq(DailySummary::getWardId, wardId)
+                .eq(DailySummary::getRecordDate, date)
+                .eq(DailySummary::getIsAbnormal, 1));
         Map<Long, String> ioAbnormalMap = new HashMap<>();
-        for (Map<String, Object> ab : abnRows) {
-            ioAbnormalMap.put(toLong(ab.get("patient_id")),
-                    "出入量预警(入" + ab.get("total_intake") + "/出" + ab.get("total_output") + "ml)");
+        for (DailySummary ab : abnRows) {
+            ioAbnormalMap.put(ab.getPatientId(),
+                    "出入量预警(入" + ab.getTotalIntake() + "/出" + ab.getTotalOutput() + "ml)");
         }
 
-        // 6. 查询本病区所有生效中的逐床交班记录（BASE 全部生效 + TODO 全部未完成或当日已完成 + RED 当日生效）
-        List<Map<String, Object>> noteRows = jdbcTemplate.queryForList(
-                "SELECT id, patient_id, bed_no, note_type, content, is_star, shift_date, shift_code, " +
-                        "status, done_by_name, done_time, source, created_by_name, create_time " +
-                        "FROM ward_bed_handover_note " +
-                        "WHERE ward_id = ? AND (" +
-                        "  (note_type = 'BASE' AND status = 'ACTIVE') " +
-                        "  OR (note_type = 'TODO' AND (status = 'ACTIVE' OR (status = 'DONE' AND shift_date = ?))) " +
-                        "  OR (note_type = 'RED' AND shift_date = ? AND status = 'ACTIVE')" +
-                        ") ORDER BY is_star DESC, id ASC",
-                wardId, Date.valueOf(date), Date.valueOf(date));
+        // 6. 查询本病区所有生效中的逐床交班记录（XML 承载复杂多分支条件）
+        List<WardBedHandoverNote> noteRows = noteMapper.selectActiveNotesForSheet(wardId, date);
+        if (noteRows == null) {
+            noteRows = Collections.emptyList();
+        }
 
         Map<Long, List<Map<String, Object>>> baseNoteMap = new HashMap<>();
         Map<Long, List<Map<String, Object>>> redNoteMap = new HashMap<>();
         Map<Long, List<Map<String, Object>>> todoNoteMap = new HashMap<>();
-        for (Map<String, Object> n : noteRows) {
-            Long pid = toLong(n.get("patient_id"));
+        for (WardBedHandoverNote n : noteRows) {
+            Long pid = n.getPatientId();
             Map<String, Object> item = new LinkedHashMap<>();
-            item.put("id", n.get("id"));
-            item.put("noteType", n.get("note_type"));
-            item.put("content", n.get("content"));
-            item.put("isStar", toInt(n.get("is_star")) == 1);
-            item.put("shiftDate", n.get("shift_date") == null ? null : n.get("shift_date").toString());
-            item.put("shiftCode", n.get("shift_code"));
-            item.put("status", n.get("status"));
-            item.put("doneByName", n.get("done_by_name"));
-            item.put("doneTime", n.get("done_time"));
-            item.put("createdByName", n.get("created_by_name"));
-            item.put("createTime", n.get("create_time"));
-            String nt = String.valueOf(n.get("note_type"));
+            item.put("id", n.getId());
+            item.put("noteType", n.getNoteType());
+            item.put("content", n.getContent());
+            item.put("isStar", n.getIsStar() != null && n.getIsStar() == 1);
+            item.put("shiftDate", n.getShiftDate() == null ? null : n.getShiftDate().toString());
+            item.put("shiftCode", n.getShiftCode());
+            item.put("status", n.getStatus());
+            item.put("doneByName", n.getDoneByName());
+            item.put("doneTime", n.getDoneTime());
+            item.put("createdByName", n.getCreatedByName());
+            item.put("createTime", n.getCreateTime());
+            String nt = n.getNoteType();
             if ("BASE".equals(nt)) {
                 baseNoteMap.computeIfAbsent(pid, k -> new ArrayList<>()).add(item);
             } else if ("TODO".equals(nt)) {
@@ -210,24 +245,20 @@ public class BedHandoverService {
         List<String> starBeds = new ArrayList<>();
         int pendingTodoCount = 0;
 
-        for (Map<String, Object> p : patientRows) {
-            String bedNo = safeStr(p.get("bed_no"));
+        for (Patient p : patientRows) {
+            String bedNo = safeStr(p.getBedNo());
             int bedNum = extractBedNum(bedNo);
             if (filterStart > 0 && (bedNum < filterStart || bedNum > filterEnd)) {
                 continue;
             }
-            Long pid = toLong(p.get("id"));
+            Long pid = p.getId();
             String pKey = patientKey(pid, bedNo);
 
             // 判断是否 New（入院日期在当日或前一日）
-            boolean isNew = false;
-            if (p.get("admission_date") != null) {
-                LocalDate adm = LocalDate.parse(p.get("admission_date").toString());
-                isNew = !adm.isBefore(date.minusDays(1));
-            }
-            String nursingLevel = safeStr(p.get("nursing_level"));
+            boolean isNew = p.getAdmissionDate() != null && !p.getAdmissionDate().isBefore(date.minusDays(1));
+            String nursingLevel = safeStr(p.getNursingLevel());
             boolean isHighNursing = "SPECIAL".equals(nursingLevel) || "LEVEL_1".equals(nursingLevel);
-            boolean needIo = toInt(p.get("need_io_record")) == 1;
+            boolean needIo = p.getNeedIoRecord() != null && p.getNeedIoRecord() == 1;
 
             // 合并黑字底稿标签（自动来源：护理级别、留置管路、图5右侧12项、记出入量）
             LinkedHashSet<String> autoBaseTags = new LinkedHashSet<>();
@@ -236,7 +267,7 @@ public class BedHandoverService {
             else if ("LEVEL_1".equals(nursingLevel)) autoBaseTags.add("I级");
             else if ("LEVEL_2".equals(nursingLevel)) autoBaseTags.add("II级");
             if (needIo) autoBaseTags.add("记出入量");
-            if ("EMERGENCY".equals(safeStr(p.get("admission_type")))) autoBaseTags.add("急诊");
+            if ("EMERGENCY".equals(safeStr(p.getAdmissionType()))) autoBaseTags.add("急诊");
 
             // 图5右侧12项同步到黑字底稿
             List<String> spBase = specialBaseMap.getOrDefault(pKey, Collections.emptyList());
@@ -270,14 +301,14 @@ public class BedHandoverService {
 
             Map<String, Object> bedRow = new LinkedHashMap<>();
             bedRow.put("patientId", pid);
-            bedRow.put("bedId", p.get("bed_id"));
+            bedRow.put("bedId", p.getBedId());
             bedRow.put("bedNo", bedNo);
             bedRow.put("bedNum", bedNum);
-            bedRow.put("hospitalNo", p.get("hospital_no"));
-            bedRow.put("patientName", p.get("patient_name"));
-            bedRow.put("gender", p.get("gender"));
-            bedRow.put("age", p.get("age"));
-            bedRow.put("diagnosis", p.get("diagnosis"));
+            bedRow.put("hospitalNo", p.getHospitalNo());
+            bedRow.put("patientName", p.getPatientName());
+            bedRow.put("gender", p.getGender());
+            bedRow.put("age", p.getAge());
+            bedRow.put("diagnosis", p.getDiagnosis());
             bedRow.put("nursingLevel", nursingLevel);
             bedRow.put("isNew", isNew);
             bedRow.put("needIoRecord", needIo);
@@ -321,56 +352,56 @@ public class BedHandoverService {
         if (!"BASE".equals(noteType) && !"RED".equals(noteType) && !"TODO".equals(noteType)) {
             throw new BusinessException("不支持的记录类型：" + noteType);
         }
-        List<Map<String, Object>> pRows = jdbcTemplate.queryForList(
-                "SELECT id, hospital_id, ward_id, bed_id, bed_no FROM patient WHERE id = ?", dto.getPatientId());
-        if (pRows.isEmpty()) {
+        Patient p = patientMapper.selectById(dto.getPatientId());
+        if (p == null) {
             throw new BusinessException("病患档案不存在");
         }
-        Map<String, Object> p = pRows.get(0);
         LocalDate date = isBlank(dto.getShiftDate()) ? LocalDate.now() : parseDate(dto.getShiftDate());
-        Long hospitalId = p.get("hospital_id") != null ? toLong(p.get("hospital_id")) : TenantContext.getHospitalId();
+        Long hospitalId = p.getHospitalId() != null ? p.getHospitalId() : TenantContext.getHospitalId();
 
-        jdbcTemplate.update(
-                "INSERT INTO ward_bed_handover_note " +
-                        "(hospital_id, ward_id, patient_id, bed_id, bed_no, note_type, content, is_star, " +
-                        "shift_date, shift_code, status, source, created_by, created_by_name) " +
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', 'MANUAL', ?, ?)",
-                hospitalId == null ? 1L : hospitalId,
-                dto.getWardId(),
-                dto.getPatientId(),
-                p.get("bed_id"),
-                safeStr(p.get("bed_no")),
-                noteType,
-                dto.getContent().trim(),
-                (dto.getIsStar() != null && dto.getIsStar() == 1) ? 1 : 0,
-                Date.valueOf(date),
-                isBlank(dto.getShiftCode()) ? null : dto.getShiftCode().trim().toUpperCase(),
-                UserContext.getUserId(),
-                currentOperatorName());
+        WardBedHandoverNote note = new WardBedHandoverNote();
+        note.setHospitalId(hospitalId == null ? 1L : hospitalId);
+        note.setWardId(dto.getWardId());
+        note.setPatientId(dto.getPatientId());
+        note.setBedId(p.getBedId());
+        note.setBedNo(safeStr(p.getBedNo()));
+        note.setNoteType(noteType);
+        note.setContent(dto.getContent().trim());
+        note.setIsStar((dto.getIsStar() != null && dto.getIsStar() == 1) ? 1 : 0);
+        note.setShiftDate(date);
+        note.setShiftCode(isBlank(dto.getShiftCode()) ? null : dto.getShiftCode().trim().toUpperCase());
+        note.setStatus("ACTIVE");
+        note.setSource("MANUAL");
+        note.setCreatedBy(UserContext.getUserId());
+        note.setCreatedByName(currentOperatorName());
+        noteMapper.insert(note);
 
-        Long newId = jdbcTemplate.queryForObject("SELECT LAST_INSERT_ID()", Long.class);
         Map<String, Object> res = new LinkedHashMap<>();
-        res.put("id", newId);
+        res.put("id", note.getId());
         return res;
     }
 
     @Transactional(rollbackFor = Exception.class)
     public Map<String, Object> toggleDone(Long noteId) {
-        List<Map<String, Object>> rows = jdbcTemplate.queryForList(
-                "SELECT id, status FROM ward_bed_handover_note WHERE id = ?", noteId);
-        if (rows.isEmpty()) {
+        WardBedHandoverNote note = noteMapper.selectById(noteId);
+        if (note == null) {
             throw new BusinessException("记录不存在");
         }
-        String cur = safeStr(rows.get(0).get("status"));
-        String next = "DONE".equals(cur) ? "ACTIVE" : "DONE";
+        String next = "DONE".equals(note.getStatus()) ? "ACTIVE" : "DONE";
         if ("DONE".equals(next)) {
-            jdbcTemplate.update(
-                    "UPDATE ward_bed_handover_note SET status = 'DONE', done_by = ?, done_by_name = ?, done_time = ? WHERE id = ?",
-                    UserContext.getUserId(), currentOperatorName(), java.sql.Timestamp.valueOf(LocalDateTime.now()), noteId);
+            noteMapper.update(null, new LambdaUpdateWrapper<WardBedHandoverNote>()
+                    .set(WardBedHandoverNote::getStatus, "DONE")
+                    .set(WardBedHandoverNote::getDoneBy, UserContext.getUserId())
+                    .set(WardBedHandoverNote::getDoneByName, currentOperatorName())
+                    .set(WardBedHandoverNote::getDoneTime, LocalDateTime.now())
+                    .eq(WardBedHandoverNote::getId, noteId));
         } else {
-            jdbcTemplate.update(
-                    "UPDATE ward_bed_handover_note SET status = 'ACTIVE', done_by = NULL, done_by_name = NULL, done_time = NULL WHERE id = ?",
-                    noteId);
+            noteMapper.update(null, new LambdaUpdateWrapper<WardBedHandoverNote>()
+                    .set(WardBedHandoverNote::getStatus, "ACTIVE")
+                    .set(WardBedHandoverNote::getDoneBy, null)
+                    .set(WardBedHandoverNote::getDoneByName, null)
+                    .set(WardBedHandoverNote::getDoneTime, null)
+                    .eq(WardBedHandoverNote::getId, noteId));
         }
         Map<String, Object> res = new LinkedHashMap<>();
         res.put("id", noteId);
@@ -380,13 +411,14 @@ public class BedHandoverService {
 
     @Transactional(rollbackFor = Exception.class)
     public Map<String, Object> toggleStar(Long noteId) {
-        List<Map<String, Object>> rows = jdbcTemplate.queryForList(
-                "SELECT id, is_star FROM ward_bed_handover_note WHERE id = ?", noteId);
-        if (rows.isEmpty()) {
+        WardBedHandoverNote note = noteMapper.selectById(noteId);
+        if (note == null) {
             throw new BusinessException("记录不存在");
         }
-        int next = toInt(rows.get(0).get("is_star")) == 1 ? 0 : 1;
-        jdbcTemplate.update("UPDATE ward_bed_handover_note SET is_star = ? WHERE id = ?", next, noteId);
+        int next = (note.getIsStar() != null && note.getIsStar() == 1) ? 0 : 1;
+        noteMapper.update(null, new LambdaUpdateWrapper<WardBedHandoverNote>()
+                .set(WardBedHandoverNote::getIsStar, next)
+                .eq(WardBedHandoverNote::getId, noteId));
         Map<String, Object> res = new LinkedHashMap<>();
         res.put("id", noteId);
         res.put("isStar", next == 1);
@@ -395,16 +427,15 @@ public class BedHandoverService {
 
     @Transactional(rollbackFor = Exception.class)
     public void deleteNote(Long noteId) {
-        jdbcTemplate.update("DELETE FROM ward_bed_handover_note WHERE id = ?", noteId);
+        noteMapper.deleteById(noteId);
     }
 
     /**
-     * 一键将当前电子活页交班本汇总为结构化文本，写入 shift_handover 交班单（供提交交班与小程序签字存档）
+     * 仅根据电子活页交班本汇总报告文本（不写库，供多护士独立提交交班复用）
      */
     @SuppressWarnings("unchecked")
-    @Transactional(rollbackFor = Exception.class)
-    public Map<String, Object> generateReportToHandover(BedHandoverDtos.GenerateReport dto) {
-        Map<String, Object> sheet = getSheet(dto.getWardId(), dto.getShiftDate(), dto.getShiftCode(), null);
+    public Map<String, Object> buildReportSummary(Long wardId, String shiftDate, String shiftCode) {
+        Map<String, Object> sheet = getSheet(wardId, shiftDate, shiftCode, null);
         Map<String, Object> summary = (Map<String, Object>) sheet.get("summary");
         List<Map<String, Object>> beds = (List<Map<String, Object>>) sheet.get("beds");
 
@@ -455,18 +486,26 @@ public class BedHandoverService {
         if (!isBlank(spCases)) {
             sb.append("\n三、特殊事项登记簿补充\n").append(spCases).append("\n");
         }
+        Map<String, Object> res = new LinkedHashMap<>();
+        res.put("date", String.valueOf(sheet.get("date")));
+        res.put("shiftCode", String.valueOf(sheet.get("shiftCode")));
+        res.put("reportText", sb.toString());
+        res.put("bedCount", shown);
+        return res;
+    }
 
-        String reportText = sb.toString();
+    public Map<String, Object> generateReportToHandover(BedHandoverDtos.GenerateReport dto) {
+        Map<String, Object> built = buildReportSummary(dto.getWardId(), dto.getShiftDate(), dto.getShiftCode());
         HandoverSaveDTO saveDTO = new HandoverSaveDTO();
         saveDTO.setWardId(dto.getWardId());
-        saveDTO.setShiftDate(String.valueOf(sheet.get("date")));
-        saveDTO.setShiftType(String.valueOf(sheet.get("shiftCode")));
-        saveDTO.setReportText(reportText);
+        saveDTO.setShiftDate(String.valueOf(built.get("date")));
+        saveDTO.setShiftType(String.valueOf(built.get("shiftCode")));
+        saveDTO.setReportText(String.valueOf(built.get("reportText")));
         shiftHandoverService.save(saveDTO);
 
         Map<String, Object> res = new LinkedHashMap<>();
-        res.put("reportText", reportText);
-        res.put("bedCount", shown);
+        res.put("reportText", built.get("reportText"));
+        res.put("bedCount", built.get("bedCount"));
         return res;
     }
 
@@ -494,9 +533,11 @@ public class BedHandoverService {
         if (uid == null) return "系统";
         try {
             if ("SUPER_ADMIN".equals(role) || "HOSPITAL_ADMIN".equals(role)) {
-                return jdbcTemplate.queryForObject("SELECT real_name FROM sys_admin_user WHERE id = ?", String.class, uid);
+                SysAdminUser admin = adminUserMapper.selectById(uid);
+                return admin == null ? null : admin.getRealName();
             }
-            return jdbcTemplate.queryForObject("SELECT real_name FROM nurse WHERE id = ?", String.class, uid);
+            Nurse nurse = nurseMapper.selectById(uid);
+            return nurse == null ? null : nurse.getRealName();
         } catch (Exception e) {
             return "操作人#" + uid;
         }

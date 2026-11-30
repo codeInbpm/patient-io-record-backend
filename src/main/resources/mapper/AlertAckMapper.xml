@@ -1,0 +1,212 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.patient.io.mapper.AlertAckMapper">
+
+    <select id="selectTimeline" resultType="java.util.LinkedHashMap">
+        SELECT action,
+               from_status,
+               to_status,
+               operator_name,
+               operator_role,
+               target_name,
+               channel,
+               note,
+               create_time
+        FROM alert_action_log
+        WHERE alert_key = #{alertKey}
+        ORDER BY id ASC
+    </select>
+
+    <insert id="upsertNotify">
+        INSERT INTO alert_ack (
+            hospital_id, alert_key, alert_type, ref_id, patient_id, ward_id, level, status,
+            assignee_id, assignee_name, notified_at, notify_count, snapshot
+        ) VALUES (
+            #{hospitalId}, #{alertKey}, #{alertType}, #{refId}, #{patientId}, #{wardId}, #{level}, 'NOTIFIED',
+            #{assigneeId}, #{assigneeName}, #{notifiedAt}, 1, #{snapshot}
+        )
+        ON DUPLICATE KEY UPDATE
+            status = IF(status = 'OPEN', 'NOTIFIED', status),
+            assignee_id = VALUES(assignee_id),
+            assignee_name = VALUES(assignee_name),
+            notified_at = IFNULL(notified_at, VALUES(notified_at)),
+            notify_count = notify_count + 1,
+            snapshot = IFNULL(VALUES(snapshot), snapshot)
+    </insert>
+
+    <insert id="upsertAccept">
+        INSERT INTO alert_ack (
+            hospital_id, alert_key, alert_type, ref_id, patient_id, ward_id, level, status,
+            assignee_id, assignee_name, notified_at, accept_time, notify_count, snapshot
+        ) VALUES (
+            #{hospitalId}, #{alertKey}, #{alertType}, #{refId}, #{patientId}, #{wardId}, #{level}, 'ACKED',
+            #{assigneeId}, #{assigneeName}, #{notifiedAt}, #{acceptTime}, 0, #{snapshot}
+        )
+        ON DUPLICATE KEY UPDATE
+            status = 'ACKED',
+            assignee_id = VALUES(assignee_id),
+            assignee_name = VALUES(assignee_name),
+            accept_time = VALUES(accept_time),
+            notified_at = IFNULL(notified_at, VALUES(notified_at)),
+            snapshot = IFNULL(VALUES(snapshot), snapshot)
+    </insert>
+
+    <insert id="upsertResolve">
+        INSERT INTO alert_ack (
+            hospital_id, alert_key, alert_type, ref_id, patient_id, ward_id, level, status,
+            assignee_id, assignee_name, resolve_time, auto_close_at, note, snapshot
+        ) VALUES (
+            #{hospitalId}, #{alertKey}, #{alertType}, #{refId}, #{patientId}, #{wardId}, #{level}, 'RESOLVED',
+            #{assigneeId}, #{assigneeName}, #{resolveTime}, #{autoCloseAt}, #{note}, #{snapshot}
+        )
+        ON DUPLICATE KEY UPDATE
+            status = 'RESOLVED',
+            resolve_time = VALUES(resolve_time),
+            auto_close_at = VALUES(auto_close_at),
+            note = VALUES(note),
+            assignee_name = IFNULL(assignee_name, VALUES(assignee_name)),
+            snapshot = IFNULL(VALUES(snapshot), snapshot)
+    </insert>
+
+    <insert id="upsertClose">
+        INSERT INTO alert_ack (
+            hospital_id, alert_key, alert_type, ref_id, patient_id, ward_id, level, status,
+            owner_id, owner_name, close_time, note, close_mode, close_reason, close_note, close_measures,
+            bedside_verified, closer_id, closer_name, closer_role, snapshot
+        ) VALUES (
+            #{hospitalId}, #{alertKey}, #{alertType}, #{refId}, #{patientId}, #{wardId}, #{level}, 'CLOSED',
+            #{ownerId}, #{ownerName}, #{closeTime}, #{note}, #{closeMode}, #{closeReason}, #{closeNote}, #{closeMeasures},
+            #{bedsideVerified}, #{closerId}, #{closerName}, #{closerRole}, #{snapshot}
+        )
+        ON DUPLICATE KEY UPDATE
+            status = 'CLOSED',
+            close_time = VALUES(close_time),
+            close_mode = VALUES(close_mode),
+            close_reason = VALUES(close_reason),
+            close_note = VALUES(close_note),
+            close_measures = VALUES(close_measures),
+            bedside_verified = VALUES(bedside_verified),
+            closer_id = VALUES(closer_id),
+            closer_name = VALUES(closer_name),
+            closer_role = VALUES(closer_role),
+            auto_close_at = NULL,
+            snapshot = IFNULL(VALUES(snapshot), snapshot)
+    </insert>
+
+    <update id="autoCloseByKey">
+        UPDATE alert_ack
+        SET status = 'CLOSED',
+            close_time = NOW(),
+            close_mode = 'AUTO',
+            close_reason = 'RESOLVE_TIMEOUT',
+            close_note = IF(IFNULL(close_note, '') = '', #{text}, CONCAT(close_note, '；', #{text})),
+            closer_id = NULL,
+            closer_name = '系统',
+            closer_role = 'SYSTEM',
+            auto_close_at = NULL
+        WHERE alert_key = #{alertKey}
+          AND status = 'RESOLVED'
+    </update>
+
+    <select id="selectBalanceAlertRows" resultType="java.util.LinkedHashMap">
+        SELECT ds.patient_id,
+               ds.ward_id,
+               ds.record_date,
+               ds.net_balance,
+               ds.urine_output,
+               ds.total_intake,
+               ds.total_output,
+               ds.update_time,
+               p.patient_name,
+               p.bed_no,
+               w.ward_name
+        FROM daily_summary ds
+        JOIN patient p ON ds.patient_id = p.id
+        LEFT JOIN ward w ON ds.ward_id = w.id
+        WHERE ds.is_abnormal = 1
+          AND p.status = 1
+          AND p.is_deleted = 0
+          AND ds.record_date &gt;= #{sinceDate}
+        <if test="wardId != null">
+            AND ds.ward_id = #{wardId}
+        </if>
+        <if test="hospitalId != null">
+            AND p.hospital_id = #{hospitalId}
+        </if>
+    </select>
+
+    <select id="selectInfusionAlertRows" resultType="java.util.LinkedHashMap">
+        SELECT i.id,
+               i.patient_id,
+               i.ward_id,
+               i.patient_name,
+               i.bed_no,
+               i.capacity,
+               i.usage_type,
+               i.estimated_end_time,
+               w.ward_name
+        FROM infusion_record i
+        LEFT JOIN ward w ON i.ward_id = w.id
+        WHERE i.status = 'INFUSING'
+          AND i.is_deleted = 0
+          AND i.estimated_end_time &lt;= #{deadline}
+        <if test="wardId != null">
+            AND i.ward_id = #{wardId}
+        </if>
+        <if test="hospitalId != null">
+            AND i.hospital_id = #{hospitalId}
+        </if>
+    </select>
+
+    <select id="selectAssignAlertRows" resultType="java.util.LinkedHashMap">
+        SELECT p.id AS patient_id,
+               p.ward_id,
+               p.patient_name,
+               p.bed_no,
+               p.create_time,
+               w.ward_name
+        FROM patient p
+        LEFT JOIN ward w ON p.ward_id = w.id
+        LEFT JOIN nurse_patient_relation r ON r.patient_id = p.id
+        WHERE p.status = 1
+          AND p.is_deleted = 0
+          AND r.id IS NULL
+        <if test="wardId != null">
+            AND p.ward_id = #{wardId}
+        </if>
+        <if test="hospitalId != null">
+            AND p.hospital_id = #{hospitalId}
+        </if>
+    </select>
+
+    <select id="selectHandoverAlertRows" resultType="java.util.LinkedHashMap">
+        SELECT w.id AS ward_id,
+               w.ward_name,
+               h.id AS handover_id,
+               h.status,
+               (SELECT COUNT(*) FROM patient p WHERE p.ward_id = w.id AND p.status = 1 AND p.is_deleted = 0) AS patient_count
+        FROM ward w
+        LEFT JOIN shift_handover h ON h.ward_id = w.id AND h.shift_date = #{today} AND h.shift_type = 'NIGHT'
+        WHERE w.status = 1
+        <if test="wardId != null">
+            AND w.id = #{wardId}
+        </if>
+        <if test="hospitalId != null">
+            AND w.hospital_id = #{hospitalId}
+        </if>
+    </select>
+
+    <select id="selectPrimaryNursesByPatientIds" resultType="java.util.LinkedHashMap">
+        SELECT r.patient_id,
+               n.id,
+               n.real_name
+        FROM nurse_patient_relation r
+        JOIN nurse n ON n.id = r.nurse_id
+        WHERE r.patient_id IN
+        <foreach collection="patientIds" item="pid" open="(" separator="," close=")">
+            #{pid}
+        </foreach>
+        ORDER BY r.id DESC
+    </select>
+
+</mapper>

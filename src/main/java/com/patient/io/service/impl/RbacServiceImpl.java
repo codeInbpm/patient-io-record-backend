@@ -3,6 +3,7 @@ package com.patient.io.service.impl;
 import cn.hutool.core.util.StrUtil;
 import cn.hutool.crypto.SecureUtil;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.patient.io.common.BusinessException;
 import com.patient.io.common.ScopeContext;
 import com.patient.io.common.TenantContext;
@@ -10,12 +11,15 @@ import com.patient.io.common.UserContext;
 import com.patient.io.dto.RbacDtos;
 import com.patient.io.entity.Nurse;
 import com.patient.io.entity.SysAdminUser;
+import com.patient.io.entity.SysAuditLog;
 import com.patient.io.entity.SysPermission;
 import com.patient.io.entity.SysRole;
 import com.patient.io.entity.SysRolePermission;
 import com.patient.io.entity.SysUserRole;
 import com.patient.io.mapper.NurseMapper;
+import com.patient.io.mapper.RbacQueryMapper;
 import com.patient.io.mapper.SysAdminUserMapper;
+import com.patient.io.mapper.SysAuditLogMapper;
 import com.patient.io.mapper.SysPermissionMapper;
 import com.patient.io.mapper.SysRoleMapper;
 import com.patient.io.mapper.SysRolePermissionMapper;
@@ -25,7 +29,6 @@ import com.patient.io.service.RbacService;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -83,7 +86,9 @@ public class RbacServiceImpl implements RbacService {
     @Autowired
     private NurseMapper nurseMapper;
     @Autowired
-    private JdbcTemplate jdbcTemplate;
+    private RbacQueryMapper rbacQueryMapper;
+    @Autowired
+    private SysAuditLogMapper auditLogMapper;
     @Autowired
     private AuditService auditService;
 
@@ -369,19 +374,10 @@ public class RbacServiceImpl implements RbacService {
     }
 
     private Map<String, Object> accountRow(String userType, Long userId) {
-        String sql;
         if (TYPE_ADMIN.equals(userType)) {
-            sql = "SELECT a.id AS user_id, a.username AS login_name, a.real_name, a.hospital_id, " +
-                    "h.hospital_name, a.phone, a.status, a.role AS primary_role " +
-                    "FROM sys_admin_user a LEFT JOIN hospital h ON h.id = a.hospital_id WHERE a.id = ?";
-        } else {
-            sql = "SELECT n.id AS user_id, n.job_number AS login_name, n.real_name, n.hospital_id, " +
-                    "COALESCE(n.hospital_name, h.hospital_name) AS hospital_name, n.phone, n.status, " +
-                    "n.role AS primary_role, n.dept_id, n.ward_id, n.ward_name, n.department " +
-                    "FROM nurse n LEFT JOIN hospital h ON h.id = n.hospital_id WHERE n.id = ?";
+            return rbacQueryMapper.selectAdminAccountRow(userId);
         }
-        List<Map<String, Object>> rows = jdbcTemplate.queryForList(sql, userId);
-        return rows.isEmpty() ? null : rows.get(0);
+        return rbacQueryMapper.selectNurseAccountRow(userId);
     }
 
     // ==================== 权限与角色 ====================
@@ -405,18 +401,7 @@ public class RbacServiceImpl implements RbacService {
 
     @Override
     public List<Map<String, Object>> listRoles(Long hospitalId) {
-        StringBuilder sql = new StringBuilder(
-                "SELECT r.*, " +
-                        "(SELECT COUNT(1) FROM sys_role_permission rp WHERE rp.role_id = r.id) AS perm_count, " +
-                        "(SELECT COUNT(1) FROM sys_user_role ur WHERE ur.role_id = r.id AND ur.status = 1) AS user_count " +
-                        "FROM sys_role r WHERE (r.hospital_id = 0");
-        List<Object> params = new ArrayList<>();
-        if (hospitalId != null && hospitalId > 0) {
-            sql.append(" OR r.hospital_id = ?");
-            params.add(hospitalId);
-        }
-        sql.append(") ORDER BY r.hospital_id, r.sort_order, r.id");
-        List<Map<String, Object>> rows = jdbcTemplate.queryForList(sql.toString(), params.toArray());
+        List<Map<String, Object>> rows = rbacQueryMapper.selectRolesWithCounts(hospitalId);
         return rows.stream().map(this::camelRole).collect(Collectors.toList());
     }
 
@@ -521,9 +506,8 @@ public class RbacServiceImpl implements RbacService {
         List<String> codes = permCodes == null ? Collections.emptyList() : permCodes.stream()
                 .filter(StrUtil::isNotBlank).distinct().collect(Collectors.toList());
         if (!codes.isEmpty()) {
-            Integer valid = jdbcTemplate.queryForObject(
-                    "SELECT COUNT(1) FROM sys_permission WHERE perm_code IN (" + placeholders(codes.size()) + ")",
-                    Integer.class, codes.toArray());
+            Long valid = permissionMapper.selectCount(new LambdaQueryWrapper<SysPermission>()
+                    .in(SysPermission::getPermCode, codes));
             if (valid == null || valid != codes.size()) {
                 throw new BusinessException("存在无法识别的权限码");
             }
@@ -627,12 +611,6 @@ public class RbacServiceImpl implements RbacService {
         }
     }
 
-    private String placeholders(int n) {
-        return String.join(",", Collections.nCopies(n, "?"));
-    }
-
-    // ==================== 账号 ====================
-
     @Override
     public Map<String, Object> listAccounts(String keyword, String roleCode, Integer status,
                                             String userType, int page, int size) {
@@ -642,52 +620,11 @@ public class RbacServiceImpl implements RbacService {
         if (size < 1 || size > 200) {
             size = 20;
         }
-        StringBuilder base = new StringBuilder(
-                "SELECT * FROM ( " +
-                        "SELECT 'ADMIN' AS user_type, a.id AS user_id, a.username AS login_name, a.real_name, " +
-                        "a.hospital_id, h.hospital_name, NULL AS dept_id, NULL AS ward_id, NULL AS ward_name, " +
-                        "NULL AS department, a.phone, a.status, a.role AS primary_role " +
-                        "FROM sys_admin_user a LEFT JOIN hospital h ON h.id = a.hospital_id " +
-                        "UNION ALL " +
-                        "SELECT 'NURSE' AS user_type, n.id AS user_id, n.job_number AS login_name, n.real_name, " +
-                        "n.hospital_id, COALESCE(n.hospital_name, h.hospital_name) AS hospital_name, " +
-                        "n.dept_id, n.ward_id, n.ward_name, n.department, n.phone, n.status, n.role AS primary_role " +
-                        "FROM nurse n LEFT JOIN hospital h ON h.id = n.hospital_id " +
-                        ") t WHERE 1 = 1");
-        List<Object> params = new ArrayList<>();
-
         Long tenant = TenantContext.getHospitalId();
-        if (tenant != null) {
-            base.append(" AND t.hospital_id = ?");
-            params.add(tenant);
-        }
-        if (StrUtil.isNotBlank(userType)) {
-            base.append(" AND t.user_type = ?");
-            params.add(userType);
-        }
-        if (StrUtil.isNotBlank(keyword)) {
-            base.append(" AND (t.real_name LIKE ? OR t.login_name LIKE ?)");
-            params.add("%" + keyword.trim() + "%");
-            params.add("%" + keyword.trim() + "%");
-        }
-        if (status != null) {
-            base.append(" AND t.status = ?");
-            params.add(status);
-        }
-        if (StrUtil.isNotBlank(roleCode)) {
-            base.append(" AND EXISTS (SELECT 1 FROM sys_user_role ur JOIN sys_role r ON r.id = ur.role_id " +
-                    "WHERE ur.user_type = t.user_type AND ur.user_id = t.user_id AND ur.status = 1 AND r.role_code = ?)");
-            params.add(roleCode);
-        }
-
-        Integer total = jdbcTemplate.queryForObject("SELECT COUNT(1) FROM (" + base + ") c",
-                Integer.class, params.toArray());
-
-        List<Object> pageParams = new ArrayList<>(params);
-        pageParams.add(size);
-        pageParams.add((page - 1) * size);
-        List<Map<String, Object>> rows = jdbcTemplate.queryForList(
-                base + " ORDER BY t.status DESC, t.user_type, t.user_id LIMIT ? OFFSET ?", pageParams.toArray());
+        String kw = StrUtil.isNotBlank(keyword) ? keyword.trim() : null;
+        long total = rbacQueryMapper.countAccounts(tenant, userType, kw, status, roleCode);
+        List<Map<String, Object>> rows = rbacQueryMapper.selectAccountPage(
+                tenant, userType, kw, status, roleCode, size, (page - 1) * size);
 
         Map<String, List<Map<String, Object>>> roleMap = roleMapFor(rows);
         List<Map<String, Object>> list = new ArrayList<>();
@@ -712,7 +649,7 @@ public class RbacServiceImpl implements RbacService {
         }
 
         Map<String, Object> result = new LinkedHashMap<>();
-        result.put("total", total == null ? 0 : total);
+        result.put("total", total);
         result.put("page", page);
         result.put("size", size);
         result.put("list", list);
@@ -735,21 +672,7 @@ public class RbacServiceImpl implements RbacService {
         if (adminIds.isEmpty() && nurseIds.isEmpty()) {
             return grouped;
         }
-        List<String> clauses = new ArrayList<>();
-        List<Object> params = new ArrayList<>();
-        if (!adminIds.isEmpty()) {
-            clauses.add("(ur.user_type = 'ADMIN' AND ur.user_id IN (" + placeholders(adminIds.size()) + "))");
-            params.addAll(adminIds);
-        }
-        if (!nurseIds.isEmpty()) {
-            clauses.add("(ur.user_type = 'NURSE' AND ur.user_id IN (" + placeholders(nurseIds.size()) + "))");
-            params.addAll(nurseIds);
-        }
-        String sql = "SELECT ur.user_type, ur.user_id, r.id AS role_id, r.role_code, r.role_name, " +
-                "r.data_scope, r.builtin, ur.ward_ids, ur.effective_to, ur.dept_id " +
-                "FROM sys_user_role ur JOIN sys_role r ON r.id = ur.role_id " +
-                "WHERE ur.status = 1 AND (" + String.join(" OR ", clauses) + ") ORDER BY r.sort_order";
-        List<Map<String, Object>> grants = jdbcTemplate.queryForList(sql, params.toArray());
+        List<Map<String, Object>> grants = rbacQueryMapper.selectActiveGrantsForAccounts(adminIds, nurseIds);
         for (Map<String, Object> g : grants) {
             String k = g.get("user_type") + ":" + g.get("user_id");
             Map<String, Object> item = new LinkedHashMap<>();
@@ -767,11 +690,7 @@ public class RbacServiceImpl implements RbacService {
 
     @Override
     public List<Map<String, Object>> accountRoles(String userType, Long userId) {
-        String sql = "SELECT ur.role_id, r.role_code, r.role_name, r.data_scope, r.builtin, " +
-                "ur.ward_ids, ur.effective_to, ur.dept_id, ur.status " +
-                "FROM sys_user_role ur JOIN sys_role r ON r.id = ur.role_id " +
-                "WHERE ur.user_type = ? AND ur.user_id = ? ORDER BY r.sort_order";
-        List<Map<String, Object>> rows = jdbcTemplate.queryForList(sql, userType, userId);
+        List<Map<String, Object>> rows = rbacQueryMapper.selectAccountRoles(userType, userId);
         List<Map<String, Object>> result = new ArrayList<>();
         for (Map<String, Object> row : rows) {
             Map<String, Object> m = new LinkedHashMap<>();
@@ -841,9 +760,11 @@ public class RbacServiceImpl implements RbacService {
         // 最后一个医院管理员保护
         boolean keepsHospitalAdmin = roles.stream().anyMatch(r -> "HOSPITAL_ADMIN".equals(r.getRoleCode()));
         if (!keepsHospitalAdmin && targetHospital != null && "HOSPITAL_ADMIN".equals(target.get("primary_role"))) {
-            Integer others = jdbcTemplate.queryForObject(
-                    "SELECT COUNT(1) FROM sys_admin_user WHERE hospital_id = ? AND role = 'HOSPITAL_ADMIN' " +
-                            "AND status = 1 AND id <> ?", Integer.class, targetHospital, userId);
+            Long others = adminUserMapper.selectCount(new LambdaQueryWrapper<SysAdminUser>()
+                    .eq(SysAdminUser::getHospitalId, targetHospital)
+                    .eq(SysAdminUser::getRole, "HOSPITAL_ADMIN")
+                    .eq(SysAdminUser::getStatus, 1)
+                    .ne(SysAdminUser::getId, userId));
             if (others == null || others == 0) {
                 throw new BusinessException("每个医院至少保留一名医院管理员，操作已拦截");
             }
@@ -1021,9 +942,11 @@ public class RbacServiceImpl implements RbacService {
                 throw new BusinessException("账号不存在");
             }
             if (status == 0 && "HOSPITAL_ADMIN".equals(u.getRole()) && u.getHospitalId() != null) {
-                Integer others = jdbcTemplate.queryForObject(
-                        "SELECT COUNT(1) FROM sys_admin_user WHERE hospital_id = ? AND role = 'HOSPITAL_ADMIN' " +
-                                "AND status = 1 AND id <> ?", Integer.class, u.getHospitalId(), userId);
+                Long others = adminUserMapper.selectCount(new LambdaQueryWrapper<SysAdminUser>()
+                        .eq(SysAdminUser::getHospitalId, u.getHospitalId())
+                        .eq(SysAdminUser::getRole, "HOSPITAL_ADMIN")
+                        .eq(SysAdminUser::getStatus, 1)
+                        .ne(SysAdminUser::getId, userId));
                 if (others == null || others == 0) {
                     throw new BusinessException("每个医院至少保留一名启用的医院管理员");
                 }
@@ -1056,70 +979,65 @@ public class RbacServiceImpl implements RbacService {
         if (size < 1 || size > 200) {
             size = 20;
         }
-        StringBuilder where = new StringBuilder(" WHERE 1 = 1");
-        List<Object> params = new ArrayList<>();
+        LambdaQueryWrapper<SysAuditLog> qw = new LambdaQueryWrapper<>();
         Long tenant = TenantContext.getHospitalId();
         if (tenant != null) {
-            where.append(" AND (hospital_id = ? OR hospital_id IS NULL)");
-            params.add(tenant);
+            qw.and(w -> w.eq(SysAuditLog::getHospitalId, tenant).or().isNull(SysAuditLog::getHospitalId));
         }
         if (StrUtil.isNotBlank(keyword)) {
-            where.append(" AND (username LIKE ? OR real_name LIKE ? OR target_id LIKE ?)");
-            String like = "%" + keyword.trim() + "%";
-            params.add(like);
-            params.add(like);
-            params.add(like);
+            String kw = keyword.trim();
+            qw.and(w -> w.like(SysAuditLog::getUsername, kw)
+                    .or().like(SysAuditLog::getRealName, kw)
+                    .or().like(SysAuditLog::getTargetId, kw));
         }
         if (StrUtil.isNotBlank(action)) {
-            where.append(" AND action = ?");
-            params.add(action);
+            qw.eq(SysAuditLog::getAction, action);
         }
         if (StrUtil.isNotBlank(result)) {
-            where.append(" AND result = ?");
-            params.add(result);
+            qw.eq(SysAuditLog::getResult, result);
         }
         if (StrUtil.isNotBlank(from)) {
-            where.append(" AND create_time >= ?");
-            params.add(from + " 00:00:00");
+            qw.ge(SysAuditLog::getCreateTime, parseDateTime(from + " 00:00:00"));
         }
         if (StrUtil.isNotBlank(to)) {
-            where.append(" AND create_time <= ?");
-            params.add(to + " 23:59:59");
+            qw.le(SysAuditLog::getCreateTime, parseDateTime(to + " 23:59:59"));
         }
+        qw.orderByDesc(SysAuditLog::getId);
 
-        Integer total = jdbcTemplate.queryForObject("SELECT COUNT(1) FROM sys_audit_log" + where,
-                Integer.class, params.toArray());
-        List<Object> pageParams = new ArrayList<>(params);
-        pageParams.add(size);
-        pageParams.add((page - 1) * size);
-        List<Map<String, Object>> rows = jdbcTemplate.queryForList(
-                "SELECT * FROM sys_audit_log" + where + " ORDER BY id DESC LIMIT ? OFFSET ?", pageParams.toArray());
-
+        Page<SysAuditLog> p = auditLogMapper.selectPage(new Page<>(page, size), qw);
         List<Map<String, Object>> list = new ArrayList<>();
-        for (Map<String, Object> row : rows) {
+        for (SysAuditLog row : p.getRecords()) {
             Map<String, Object> m = new LinkedHashMap<>();
-            m.put("id", row.get("id"));
-            m.put("userType", row.get("user_type"));
-            m.put("userId", row.get("user_id"));
-            m.put("username", row.get("username"));
-            m.put("realName", row.get("real_name"));
-            m.put("roleCode", row.get("role_code"));
-            m.put("hospitalId", row.get("hospital_id"));
-            m.put("action", row.get("action"));
-            m.put("targetType", row.get("target_type"));
-            m.put("targetId", row.get("target_id"));
-            m.put("detail", row.get("detail"));
-            m.put("result", row.get("result"));
-            m.put("ip", row.get("ip"));
-            m.put("createTime", formatDateTime(row.get("create_time")));
+            m.put("id", row.getId());
+            m.put("userType", row.getUserType());
+            m.put("userId", row.getUserId());
+            m.put("username", row.getUsername());
+            m.put("realName", row.getRealName());
+            m.put("roleCode", row.getRoleCode());
+            m.put("hospitalId", row.getHospitalId());
+            m.put("action", row.getAction());
+            m.put("targetType", row.getTargetType());
+            m.put("targetId", row.getTargetId());
+            m.put("detail", row.getDetail());
+            m.put("result", row.getResult());
+            m.put("ip", row.getIp());
+            m.put("createTime", formatDateTime(row.getCreateTime()));
             list.add(m);
         }
         Map<String, Object> out = new LinkedHashMap<>();
-        out.put("total", total == null ? 0 : total);
+        out.put("total", p.getTotal());
         out.put("page", page);
         out.put("size", size);
         out.put("list", list);
         return out;
+    }
+
+    private Object parseDateTime(String s) {
+        try {
+            return new SimpleDateFormat("yyyy-MM-dd HH:mm:ss").parse(s);
+        } catch (Exception e) {
+            return s;
+        }
     }
 
     /** tinyint 经 JDBC 可能映射为 Boolean，统一归一为 0/1 */

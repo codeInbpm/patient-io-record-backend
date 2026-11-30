@@ -36,6 +36,11 @@ public interface NurseService {
     void unbindNurseWechat(Long nurseId);
 
     /**
+     * 删除医护档案（同步清理床位分配、排班与 RBAC 授权）
+     */
+    void deleteNurse(Long nurseId);
+
+    /**
      * 查询指定病房下的床位分配情况（包含该护士选中状态）
      */
     NurseAssignmentVO getNurseWardAssignments(Long nurseId, Long wardId);

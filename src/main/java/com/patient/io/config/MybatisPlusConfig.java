@@ -34,7 +34,12 @@ public class MybatisPlusConfig {
             "sys_permission",
             "sys_role_permission",
             "sys_user_role",
-            "sys_audit_log"
+            "sys_audit_log",
+            // 删除留痕表与记错反馈表没有 hospital_id 列
+            "record_delete_log",
+            "record_correction_request",
+            // 排班班次定义表使用 hospital_id=0 存平台默认班次，过滤条件显式控制
+            "shift_definition"
     );
 
     @Bean

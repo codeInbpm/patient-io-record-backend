@@ -2,6 +2,7 @@ package com.patient.io.controller;
 
 import com.patient.io.common.Result;
 import com.patient.io.dto.HandoverReceiveDTO;
+import com.patient.io.dto.NurseHandoverSubmitDTO;
 import com.patient.io.service.ShiftHandoverService;
 import com.patient.io.vo.ShiftHandoverVO;
 import lombok.RequiredArgsConstructor;
@@ -36,7 +37,13 @@ public class ShiftHandoverNurseController {
         return Result.success(shiftHandoverService.detail(id));
     }
 
-    /** 接班确认：签名图片地址由 /v1/file/upload 上传后带回 */
+    /** 责任护士直接在小程序提交本班交班（自动汇总电子活页 + 指定下一班 1 个或多个接班护士） */
+    @PostMapping("/nurse-submit")
+    public Result<ShiftHandoverVO> nurseSubmit(@RequestBody NurseHandoverSubmitDTO dto) {
+        return Result.success(shiftHandoverService.nurseSubmit(dto));
+    }
+
+    /** 接班确认：签名图片地址由 /v1/file/upload 上传后带回；确认后自动移交床位管辖权 */
     @PostMapping("/{id}/receive")
     public Result<ShiftHandoverVO> receive(@PathVariable Long id, @RequestBody HandoverReceiveDTO dto) {
         return Result.success(shiftHandoverService.receiveWithSignature(

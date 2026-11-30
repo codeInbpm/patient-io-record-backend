@@ -39,6 +39,15 @@ public class ShiftHandoverVO {
     private LocalDateTime receiveTime;
     private String signatureUrl;
 
+    /** 交班人指定的下一班接班护士（支持单选或多选） */
+    private String targetReceiverIds;
+    private String targetReceiverNames;
+    /** 接班签名后自动移交的床位数与床号留痕 */
+    private Integer handoverBedCount;
+    private String handoverBedNos;
+    /** 当前登录护士是否在指定接班名单中（小程序高亮用） */
+    private Boolean assignedToMe;
+
     private LocalDateTime createTime;
     private LocalDateTime updateTime;
 

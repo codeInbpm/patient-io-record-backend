@@ -353,7 +353,18 @@ public class InfusionServiceImpl implements InfusionService {
         Long nurseId = currentUserId;
         String nurseName = "当班护士";
         if (currentUserId != null) {
-            if ("ADMIN".equalsIgnoreCase(userType)) {
+            UserContext.CurrentUserInfo info = UserContext.get();
+            if (info != null && StrUtil.isNotBlank(info.getOpenid())) {
+                // 小程序微信登录必带 openid：通过 sys_user.bind_ref_id 还原真实护士 ID
+                SysUser user = sysUserMapper.selectById(currentUserId);
+                if (user != null && user.getBindRefId() != null) {
+                    Nurse nurse = nurseMapper.selectById(user.getBindRefId());
+                    if (nurse != null) {
+                        nurseId = nurse.getId();
+                        nurseName = nurse.getRealName();
+                    }
+                }
+            } else if ("ADMIN".equalsIgnoreCase(userType)) {
                 SysAdminUser admin = sysAdminUserMapper.selectById(currentUserId);
                 if (admin != null && StrUtil.isNotBlank(admin.getRealName())) {
                     nurseName = admin.getRealName();
@@ -363,15 +374,6 @@ public class InfusionServiceImpl implements InfusionService {
                 if (direct != null) {
                     nurseId = direct.getId();
                     nurseName = direct.getRealName();
-                } else {
-                    SysUser user = sysUserMapper.selectById(currentUserId);
-                    if (user != null && user.getBindRefId() != null) {
-                        Nurse nurse = nurseMapper.selectById(user.getBindRefId());
-                        if (nurse != null) {
-                            nurseId = nurse.getId();
-                            nurseName = nurse.getRealName();
-                        }
-                    }
                 }
             }
         }

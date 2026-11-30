@@ -1,14 +1,24 @@
 package com.patient.io.service;
 
 import com.alibaba.fastjson2.JSONObject;
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.patient.io.common.BusinessException;
 import com.patient.io.common.TenantContext;
 import com.patient.io.common.UserContext;
+import com.patient.io.entity.AlertAck;
+import com.patient.io.entity.AlertActionLog;
+import com.patient.io.entity.Nurse;
+import com.patient.io.entity.Patient;
+import com.patient.io.entity.SysAdminUser;
+import com.patient.io.mapper.AlertAckMapper;
+import com.patient.io.mapper.AlertActionLogMapper;
+import com.patient.io.mapper.NurseMapper;
+import com.patient.io.mapper.PatientMapper;
+import com.patient.io.mapper.SysAdminUserMapper;
 import com.patient.io.vo.AlertItemVO;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 
 import java.math.BigDecimal;
@@ -44,18 +54,30 @@ public class AlertCenterService {
     private static final LocalTime HANDOVER_REMIND_AFTER = LocalTime.of(18, 0);
 
     @Autowired
-    private JdbcTemplate jdbcTemplate;
+    private AlertAckMapper alertAckMapper;
+
+    @Autowired
+    private AlertActionLogMapper alertActionLogMapper;
+
+    @Autowired
+    private NurseMapper nurseMapper;
+
+    @Autowired
+    private PatientMapper patientMapper;
+
+    @Autowired
+    private SysAdminUserMapper adminUserMapper;
 
     @Autowired
     private WechatNoticeService wechatNoticeService;
 
     /** 上报已处理后多少小时未复核自动关闭 */
     @Value("${alert.auto-close-hours:6}")
-    private int autoCloseHours;
+    private int autoCloseHours = 6;
 
     /** 已关闭告警快照保留天数 */
     @Value("${alert.history-days:30}")
-    private int historyDays;
+    private int historyDays = 30;
 
     public Map<String, Object> list(Long wardId, String type, String status) {
         List<AlertItemVO> items = new ArrayList<>();
@@ -66,14 +88,15 @@ public class AlertCenterService {
 
         applyAckStates(items);
 
+        long closedToday = countClosedToday(wardId);
         Map<String, Object> counts = new LinkedHashMap<>();
         counts.put("total", items.size());
         counts.put("open", countByStatus(items, "OPEN"));
         counts.put("notified", countByStatus(items, "NOTIFIED"));
         counts.put("acked", countByStatus(items, "ACKED"));
         counts.put("resolved", countByStatus(items, "RESOLVED"));
-        counts.put("closedToday", countClosedToday(wardId));
-        counts.put("closed", countClosedToday(wardId));
+        counts.put("closedToday", closedToday);
+        counts.put("closed", closedToday);
         counts.put("high", items.stream().filter(i -> "HIGH".equals(i.getLevel()) && !"CLOSED".equals(i.getStatus())).count());
         counts.put("autoCloseHours", autoCloseHours);
 
@@ -84,7 +107,6 @@ public class AlertCenterService {
                 continue;
             }
             if (wantAll) {
-                // 全部：已关闭的也要列出来，便于回溯
                 filtered.add(item);
                 continue;
             }
@@ -93,19 +115,15 @@ public class AlertCenterService {
                     continue;
                 }
             } else if ("CLOSED".equals(item.getStatus())) {
-                // 默认只看未关闭的
                 continue;
             }
             filtered.add(item);
         }
 
-        // 已关闭 / 全部：把业务数据已恢复、实时规则不再产出的历史告警用快照补出来，
-        // 否则「关闭留痕」在最需要追溯的时候（数据修好、告警消失）反而查不到。
         if ("ALL".equalsIgnoreCase(status) || "CLOSED".equalsIgnoreCase(status)) {
             appendClosedHistory(filtered, wardId);
         }
 
-        // 患者当前的责任护士：即便还没通知，也要让管理者看到「该通知谁」
         fillPrimaryNurses(filtered);
 
         filtered.sort((a, b) -> {
@@ -144,9 +162,7 @@ public class AlertCenterService {
         if (key == null || key.isEmpty()) {
             throw new BusinessException("告警标识不能为空");
         }
-        return jdbcTemplate.queryForList(
-                "SELECT action, from_status, to_status, operator_name, operator_role, target_name, channel, note, create_time " +
-                        "FROM alert_action_log WHERE alert_key = ? ORDER BY id ASC", key);
+        return alertAckMapper.selectTimeline(key);
     }
 
     /**
@@ -167,18 +183,12 @@ public class AlertCenterService {
         }
         LocalDateTime now = LocalDateTime.now();
         String first = "OPEN".equals(alert.getStatus()) ? "NOTIFIED" : alert.getStatus();
-        jdbcTemplate.update(
-                "INSERT INTO alert_ack (hospital_id, alert_key, alert_type, ref_id, patient_id, ward_id, level, status, " +
-                        "assignee_id, assignee_name, notified_at, notify_count, snapshot) " +
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, 'NOTIFIED', ?, ?, ?, 1, ?) " +
-                        "ON DUPLICATE KEY UPDATE status = IF(status = 'OPEN', 'NOTIFIED', status), " +
-                        "assignee_id = VALUES(assignee_id), assignee_name = VALUES(assignee_name), " +
-                        "notified_at = IFNULL(notified_at, VALUES(notified_at)), " +
-                        "notify_count = notify_count + 1, " +
-                        "snapshot = IFNULL(VALUES(snapshot), snapshot)",
-                resolveHospitalId(alert.getPatientId()), key, alert.getType(), alert.getRefId(),
-                alert.getPatientId(), alert.getWardId(), alert.getLevel(),
-                target.id, target.name, now, snapshotOf(alert));
+
+        AlertAck ack = baseAck(alert, key);
+        ack.setAssigneeId(target.id);
+        ack.setAssigneeName(target.name);
+        ack.setNotifiedAt(now);
+        alertAckMapper.upsertNotify(ack);
 
         String ch = channel == null || channel.isEmpty() ? "WECHAT" : channel;
         try {
@@ -193,10 +203,11 @@ public class AlertCenterService {
         } catch (Exception e) {
             log.warn("告警通知发送失败 key={} 接收人={}: {}", key, target.name, e.getMessage());
         }
+        String operator = currentUserName();
         writeLog(key, alert.getType(), "OPEN".equals(alert.getStatus()) ? "NOTIFY" : "REMIND",
-                alert.getStatus(), first, currentUserName(), UserContext.getRole(),
+                alert.getStatus(), first, operator, UserContext.getRole(),
                 target.name, ch, "通知内容：" + alert.getTitle());
-        log.info("告警已通知: key={} 接收人={} by={}", key, target.name, currentUserName());
+        log.info("告警已通知: key={} 接收人={} by={}", key, target.name, operator);
     }
 
     /** 责任护士接单 */
@@ -209,28 +220,25 @@ public class AlertCenterService {
             throw new BusinessException("告警已关闭，无法接单");
         }
         Long userId = UserContext.getUserId();
+        String operator = currentUserName();
         Long assigneeId = alert.getAssigneeId() == null ? userId : alert.getAssigneeId();
-        String assigneeName = alert.getAssigneeId() == null ? currentUserName() : alert.getAssigneeName();
+        String assigneeName = alert.getAssigneeId() == null ? operator : alert.getAssigneeName();
         LocalDateTime now = LocalDateTime.now();
-        jdbcTemplate.update(
-                "INSERT INTO alert_ack (hospital_id, alert_key, alert_type, ref_id, patient_id, ward_id, level, status, " +
-                        "assignee_id, assignee_name, notified_at, accept_time, notify_count, snapshot) " +
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, 'ACKED', ?, ?, ?, ?, 0, ?) " +
-                        "ON DUPLICATE KEY UPDATE status = 'ACKED', assignee_id = VALUES(assignee_id), " +
-                        "assignee_name = VALUES(assignee_name), accept_time = VALUES(accept_time), " +
-                        "notified_at = IFNULL(notified_at, VALUES(notified_at)), " +
-                        "snapshot = IFNULL(VALUES(snapshot), snapshot)",
-                resolveHospitalId(alert.getPatientId()), key, alert.getType(), alert.getRefId(),
-                alert.getPatientId(), alert.getWardId(), alert.getLevel(),
-                assigneeId, assigneeName, now, now, snapshotOf(alert));
+
+        AlertAck ack = baseAck(alert, key);
+        ack.setAssigneeId(assigneeId);
+        ack.setAssigneeName(assigneeName);
+        ack.setNotifiedAt(now);
+        ack.setAcceptTime(now);
+        alertAckMapper.upsertAccept(ack);
+
         writeLog(key, alert.getType(), "ACCEPT", alert.getStatus(), "ACKED",
-                currentUserName(), UserContext.getRole(), assigneeName, "APP", "责任护士已接单");
+                operator, UserContext.getRole(), assigneeName, "APP", "责任护士已接单");
         log.info("告警已接单: key={} by={}", key, assigneeName);
     }
 
     /**
      * 责任护士上报「已处理」：进入待复核，超过 autoCloseHours 未复核由定时任务自动关闭。
-     * 这一步替代了原来的「认领」，处置人始终是责任护士。
      */
     public void resolve(String key, String note) {
         AlertItemVO alert = findByKey(key);
@@ -243,21 +251,18 @@ public class AlertCenterService {
         LocalDateTime now = LocalDateTime.now();
         LocalDateTime autoCloseAt = now.plusHours(autoCloseHours);
         String text = note == null ? "" : note.trim();
-        jdbcTemplate.update(
-                "INSERT INTO alert_ack (hospital_id, alert_key, alert_type, ref_id, patient_id, ward_id, level, status, " +
-                        "assignee_id, assignee_name, resolve_time, auto_close_at, note, snapshot) " +
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, 'RESOLVED', ?, ?, ?, ?, ?, ?) " +
-                        "ON DUPLICATE KEY UPDATE status = 'RESOLVED', " +
-                        "resolve_time = VALUES(resolve_time), auto_close_at = VALUES(auto_close_at), " +
-                        "note = VALUES(note), assignee_name = IFNULL(assignee_name, VALUES(assignee_name)), " +
-                        "snapshot = IFNULL(VALUES(snapshot), snapshot)",
-                resolveHospitalId(alert.getPatientId()), key, alert.getType(), alert.getRefId(),
-                alert.getPatientId(), alert.getWardId(), alert.getLevel(),
-                alert.getAssigneeId() == null ? UserContext.getUserId() : alert.getAssigneeId(),
-                alert.getAssigneeName() == null ? currentUserName() : alert.getAssigneeName(),
-                now, autoCloseAt, text, snapshotOf(alert));
+        String operator = currentUserName();
+
+        AlertAck ack = baseAck(alert, key);
+        ack.setAssigneeId(alert.getAssigneeId() == null ? UserContext.getUserId() : alert.getAssigneeId());
+        ack.setAssigneeName(alert.getAssigneeName() == null ? operator : alert.getAssigneeName());
+        ack.setResolveTime(now);
+        ack.setAutoCloseAt(autoCloseAt);
+        ack.setNote(text);
+        alertAckMapper.upsertResolve(ack);
+
         writeLog(key, alert.getType(), "RESOLVE", alert.getStatus(), "RESOLVED",
-                currentUserName(), UserContext.getRole(), alert.getAssigneeName(), "APP",
+                operator, UserContext.getRole(), alert.getAssigneeName(), "APP",
                 "上报已处理：" + text + "；" + autoCloseHours + " 小时内未复核将自动关闭");
         log.info("告警已上报处理: key={} 自动关闭时间={}", key, autoCloseAt);
     }
@@ -278,7 +283,6 @@ public class AlertCenterService {
     public void close(String key, String note) {
         AlertItemVO alert = findByKey(key);
         if (alert == null) {
-            // 业务条件已消失、告警不再产出时仍允许补关，仅保留最小记录
             alert = new AlertItemVO();
             alert.setKey(key);
             alert.setType(key.contains(":") ? key.substring(0, key.indexOf(':')) : "UNKNOWN");
@@ -300,52 +304,58 @@ public class AlertCenterService {
         Long userId = UserContext.getUserId();
         String role = UserContext.getRole();
         String name = currentUserName();
-        jdbcTemplate.update(
-                "INSERT INTO alert_ack (hospital_id, alert_key, alert_type, ref_id, patient_id, ward_id, level, status, " +
-                        "owner_id, owner_name, close_time, note, close_mode, close_reason, close_note, close_measures, " +
-                        "bedside_verified, closer_id, closer_name, closer_role, snapshot) " +
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, 'CLOSED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) " +
-                        "ON DUPLICATE KEY UPDATE status = 'CLOSED', close_time = VALUES(close_time), " +
-                        "close_mode = VALUES(close_mode), close_reason = VALUES(close_reason), " +
-                        "close_note = VALUES(close_note), close_measures = VALUES(close_measures), " +
-                        "bedside_verified = VALUES(bedside_verified), closer_id = VALUES(closer_id), " +
-                        "closer_name = VALUES(closer_name), closer_role = VALUES(closer_role), " +
-                        "auto_close_at = NULL, snapshot = IFNULL(VALUES(snapshot), snapshot)",
-                resolveHospitalId(alert.getPatientId()), key, alert.getType(), alert.getRefId(),
-                alert.getPatientId(), alert.getWardId(), alert.getLevel(),
-                userId, name, now, text,
-                mode, reason == null ? "" : reason, text,
-                measures == null ? "" : measures, Boolean.TRUE.equals(bedsideVerified) ? 1 : 0,
-                userId, name, role, snapshotOf(alert));
+
+        AlertAck ack = baseAck(alert, key);
+        ack.setOwnerId(userId);
+        ack.setOwnerName(name);
+        ack.setCloseTime(now);
+        ack.setNote(text);
+        ack.setCloseMode(mode);
+        ack.setCloseReason(reason == null ? "" : reason);
+        ack.setCloseNote(text);
+        ack.setCloseMeasures(measures == null ? "" : measures);
+        ack.setBedsideVerified(Boolean.TRUE.equals(bedsideVerified) ? 1 : 0);
+        ack.setCloserId(userId);
+        ack.setCloserName(name);
+        ack.setCloserRole(role);
+        alertAckMapper.upsertClose(ack);
+
         writeLog(key, alert.getType(), action, alert.getStatus(), "CLOSED",
                 name, role, alert.getAssigneeName(), "BACKEND", actionLabel + "：" + text);
         log.info("告警已关闭: key={} mode={} by={}", key, mode, name);
     }
 
+    private AlertAck baseAck(AlertItemVO alert, String key) {
+        AlertAck ack = new AlertAck();
+        ack.setHospitalId(resolveHospitalId(alert.getPatientId()));
+        ack.setAlertKey(key);
+        ack.setAlertType(alert.getType());
+        ack.setRefId(alert.getRefId());
+        ack.setPatientId(alert.getPatientId());
+        ack.setWardId(alert.getWardId());
+        ack.setLevel(alert.getLevel());
+        ack.setSnapshot(snapshotOf(alert));
+        return ack;
+    }
+
     /**
      * 自动关闭：责任护士已上报处理，超过约定时限护士长仍未复核。
-     * 由定时任务调用，关闭方式记 AUTO，列表上与「手动复核」区分展示。
-     *
-     * @return 本次关闭条数
      */
     public int autoCloseExpired() {
-        List<Map<String, Object>> rows = jdbcTemplate.queryForList(
-                "SELECT alert_key, alert_type FROM alert_ack " +
-                        "WHERE status = 'RESOLVED' AND auto_close_at IS NOT NULL AND auto_close_at <= NOW() LIMIT 500");
+        List<AlertAck> rows = alertAckMapper.selectList(new LambdaQueryWrapper<AlertAck>()
+                .select(AlertAck::getAlertKey, AlertAck::getAlertType)
+                .eq(AlertAck::getStatus, "RESOLVED")
+                .isNotNull(AlertAck::getAutoCloseAt)
+                .le(AlertAck::getAutoCloseAt, LocalDateTime.now())
+                .last("LIMIT 500"));
         int closed = 0;
-        for (Map<String, Object> row : rows) {
-            String key = str(row.get("alert_key"));
+        for (AlertAck row : rows) {
+            String key = row.getAlertKey();
             String text = "责任护士已上报处理，" + autoCloseHours + " 小时内未复核，系统自动关闭";
-            int n = jdbcTemplate.update(
-                    "UPDATE alert_ack SET status = 'CLOSED', close_time = NOW(), close_mode = 'AUTO', " +
-                            "close_reason = 'RESOLVE_TIMEOUT', " +
-                            "close_note = IF(IFNULL(close_note, '') = '', ?, CONCAT(close_note, '；', ?)), " +
-                            "closer_id = NULL, closer_name = '系统', closer_role = 'SYSTEM', auto_close_at = NULL " +
-                            "WHERE alert_key = ? AND status = 'RESOLVED'",
-                    text, text, key);
+            int n = alertAckMapper.autoCloseByKey(key, text);
             if (n > 0) {
                 closed++;
-                writeLog(key, str(row.get("alert_type")), "AUTO_CLOSE", "RESOLVED", "CLOSED",
+                writeLog(key, row.getAlertType(), "AUTO_CLOSE", "RESOLVED", "CLOSED",
                         "系统", "SYSTEM", null, "SYSTEM", text);
             }
         }
@@ -360,18 +370,9 @@ public class AlertCenterService {
     // ------------------------------------------------------------------
 
     private void buildBalanceAlerts(List<AlertItemVO> items, Long wardId) {
-        StringBuilder sql = new StringBuilder(
-                "SELECT ds.patient_id, ds.ward_id, ds.record_date, ds.net_balance, ds.urine_output, " +
-                        "ds.total_intake, ds.total_output, ds.update_time, p.patient_name, p.bed_no, w.ward_name " +
-                        "FROM daily_summary ds JOIN patient p ON ds.patient_id = p.id " +
-                        "LEFT JOIN ward w ON ds.ward_id = w.id " +
-                        "WHERE ds.is_abnormal = 1 AND p.status = 1 AND p.is_deleted = 0 AND ds.record_date >= ? ");
-        List<Object> args = new ArrayList<>();
-        args.add(Date.valueOf(LocalDate.now().minusDays(1)));
-        appendWard(sql, args, wardId, "ds.ward_id");
-        appendHospital(sql, args, "p.hospital_id");
-
-        for (Map<String, Object> row : jdbcTemplate.queryForList(sql.toString(), args.toArray())) {
+        List<Map<String, Object>> rows = alertAckMapper.selectBalanceAlertRows(
+                LocalDate.now().minusDays(1), wardId, TenantContext.getHospitalId());
+        for (Map<String, Object> row : rows) {
             AlertItemVO item = new AlertItemVO();
             Long patientId = toLong(row.get("patient_id"));
             LocalDate date = toDate(row.get("record_date"));
@@ -405,17 +406,9 @@ public class AlertCenterService {
 
     private void buildInfusionAlerts(List<AlertItemVO> items, Long wardId) {
         LocalDateTime deadline = LocalDateTime.now().plusMinutes(INFUSION_WARN_MINUTES);
-        StringBuilder sql = new StringBuilder(
-                "SELECT i.id, i.patient_id, i.ward_id, i.patient_name, i.bed_no, i.capacity, i.usage_type, " +
-                        "i.estimated_end_time, w.ward_name " +
-                        "FROM infusion_record i LEFT JOIN ward w ON i.ward_id = w.id " +
-                        "WHERE i.status = 'INFUSING' AND i.is_deleted = 0 AND i.estimated_end_time <= ? ");
-        List<Object> args = new ArrayList<>();
-        args.add(Timestamp.valueOf(deadline));
-        appendWard(sql, args, wardId, "i.ward_id");
-        appendHospital(sql, args, "i.hospital_id");
-
-        for (Map<String, Object> row : jdbcTemplate.queryForList(sql.toString(), args.toArray())) {
+        List<Map<String, Object>> rows = alertAckMapper.selectInfusionAlertRows(
+                deadline, wardId, TenantContext.getHospitalId());
+        for (Map<String, Object> row : rows) {
             AlertItemVO item = new AlertItemVO();
             Long id = toLong(row.get("id"));
             LocalDateTime endTime = toLocalDateTime(row.get("estimated_end_time"));
@@ -445,16 +438,9 @@ public class AlertCenterService {
     }
 
     private void buildAssignAlerts(List<AlertItemVO> items, Long wardId) {
-        StringBuilder sql = new StringBuilder(
-                "SELECT p.id AS patient_id, p.ward_id, p.patient_name, p.bed_no, p.create_time, w.ward_name " +
-                        "FROM patient p LEFT JOIN ward w ON p.ward_id = w.id " +
-                        "LEFT JOIN nurse_patient_relation r ON r.patient_id = p.id " +
-                        "WHERE p.status = 1 AND p.is_deleted = 0 AND r.id IS NULL ");
-        List<Object> args = new ArrayList<>();
-        appendWard(sql, args, wardId, "p.ward_id");
-        appendHospital(sql, args, "p.hospital_id");
-
-        for (Map<String, Object> row : jdbcTemplate.queryForList(sql.toString(), args.toArray())) {
+        List<Map<String, Object>> rows = alertAckMapper.selectAssignAlertRows(
+                wardId, TenantContext.getHospitalId());
+        for (Map<String, Object> row : rows) {
             AlertItemVO item = new AlertItemVO();
             Long patientId = toLong(row.get("patient_id"));
             item.setKey("ASSIGN:" + patientId + ":" + LocalDate.now());
@@ -483,20 +469,9 @@ public class AlertCenterService {
             return;
         }
         LocalDate today = LocalDate.now();
-        StringBuilder sql = new StringBuilder(
-                "SELECT w.id AS ward_id, w.ward_name, h.id AS handover_id, h.status, " +
-                        "(SELECT COUNT(*) FROM patient p WHERE p.ward_id = w.id AND p.status = 1 AND p.is_deleted = 0) AS patient_count " +
-                        "FROM ward w LEFT JOIN shift_handover h ON h.ward_id = w.id AND h.shift_date = ? AND h.shift_type = 'NIGHT' " +
-                        "WHERE w.status = 1 ");
-        List<Object> args = new ArrayList<>();
-        args.add(Date.valueOf(today));
-        if (wardId != null) {
-            sql.append(" AND w.id = ? ");
-            args.add(wardId);
-        }
-        appendHospital(sql, args, "w.hospital_id");
-
-        for (Map<String, Object> row : jdbcTemplate.queryForList(sql.toString(), args.toArray())) {
+        List<Map<String, Object>> rows = alertAckMapper.selectHandoverAlertRows(
+                today, wardId, TenantContext.getHospitalId());
+        for (Map<String, Object> row : rows) {
             int patientCount = ((Number) row.get("patient_count")).intValue();
             if (patientCount == 0) {
                 continue;
@@ -537,90 +512,86 @@ public class AlertCenterService {
         for (AlertItemVO item : items) {
             keys.add(item.getKey());
         }
-        Map<String, Map<String, Object>> ackMap = new LinkedHashMap<>();
+        Map<String, AlertAck> ackMap = new LinkedHashMap<>();
         for (int start = 0; start < keys.size(); start += 500) {
             List<String> chunk = keys.subList(start, Math.min(start + 500, keys.size()));
-            String placeholders = String.join(",", Collections.nCopies(chunk.size(), "?"));
-            List<Map<String, Object>> rows = jdbcTemplate.queryForList(
-                    "SELECT alert_key, status, owner_name, ack_time, close_time, note, assignee_id, assignee_name, " +
-                            "notified_at, accept_time, resolve_time, auto_close_at, close_mode, close_reason, " +
-                            "close_note, close_measures, bedside_verified, closer_name, closer_role " +
-                            "FROM alert_ack WHERE alert_key IN (" + placeholders + ")",
-                    chunk.toArray());
-            for (Map<String, Object> row : rows) {
-                ackMap.put(str(row.get("alert_key")), row);
+            List<AlertAck> rows = alertAckMapper.selectList(new LambdaQueryWrapper<AlertAck>()
+                    .in(AlertAck::getAlertKey, chunk));
+            for (AlertAck row : rows) {
+                ackMap.put(row.getAlertKey(), row);
             }
         }
         for (AlertItemVO item : items) {
-            Map<String, Object> ack = ackMap.get(item.getKey());
+            AlertAck ack = ackMap.get(item.getKey());
             if (ack == null) {
                 item.setStatus("OPEN");
                 item.setStatusLabel("待通知");
                 continue;
             }
-            String status = str(ack.get("status"));
+            String status = str(ack.getStatus());
             item.setStatus(status.isEmpty() ? "OPEN" : status);
-            item.setOwnerName(str(ack.get("owner_name")));
-            item.setAckTime(toLocalDateTime(ack.get("ack_time")));
-            item.setCloseTime(toLocalDateTime(ack.get("close_time")));
-            item.setNote(str(ack.get("note")));
+            item.setOwnerName(str(ack.getOwnerName()));
+            item.setAckTime(ack.getAckTime());
+            item.setCloseTime(ack.getCloseTime());
+            item.setNote(str(ack.getNote()));
 
-            item.setAssigneeId(toLong(ack.get("assignee_id")));
-            item.setAssigneeName(str(ack.get("assignee_name")));
-            item.setNotifiedAt(toLocalDateTime(ack.get("notified_at")));
-            item.setAcceptTime(toLocalDateTime(ack.get("accept_time")));
-            item.setResolveTime(toLocalDateTime(ack.get("resolve_time")));
-            item.setAutoCloseAt(toLocalDateTime(ack.get("auto_close_at")));
-            item.setCloseMode(str(ack.get("close_mode")));
+            item.setAssigneeId(ack.getAssigneeId());
+            item.setAssigneeName(str(ack.getAssigneeName()));
+            item.setNotifiedAt(ack.getNotifiedAt());
+            item.setAcceptTime(ack.getAcceptTime());
+            item.setResolveTime(ack.getResolveTime());
+            item.setAutoCloseAt(ack.getAutoCloseAt());
+            item.setCloseMode(str(ack.getCloseMode()));
             item.setCloseModeLabel(closeModeLabel(item.getCloseMode()));
-            item.setCloseReason(str(ack.get("close_reason")));
-            item.setCloseNote(str(ack.get("close_note")));
-            item.setCloseMeasures(str(ack.get("close_measures")));
-            item.setBedsideVerified(toBoolean(ack.get("bedside_verified")));
-            item.setCloserName(str(ack.get("closer_name")));
-            item.setCloserRole(str(ack.get("closer_role")));
+            item.setCloseReason(str(ack.getCloseReason()));
+            item.setCloseNote(str(ack.getCloseNote()));
+            item.setCloseMeasures(str(ack.getCloseMeasures()));
+            item.setBedsideVerified(ack.getBedsideVerified() != null && ack.getBedsideVerified() == 1);
+            item.setCloserName(str(ack.getCloserName()));
+            item.setCloserRole(str(ack.getCloserRole()));
             item.setStatusLabel(statusLabel(item.getStatus()));
         }
     }
 
     /** 用快照还原已关闭、且实时规则不再产出的历史告警 */
     private void appendClosedHistory(List<AlertItemVO> filtered, Long wardId) {
-        StringBuilder sql = new StringBuilder(
-                "SELECT * FROM alert_ack WHERE status = 'CLOSED' AND close_time >= ? ");
-        List<Object> args = new ArrayList<>();
-        args.add(Timestamp.valueOf(LocalDate.now().minusDays(Math.max(historyDays, 1)).atStartOfDay()));
-        appendWard(sql, args, wardId, "ward_id");
-        appendHospital(sql, args, "hospital_id");
-        sql.append(" ORDER BY close_time DESC LIMIT 300");
+        LocalDateTime since = LocalDate.now().minusDays(Math.max(historyDays, 1)).atStartOfDay();
+        LambdaQueryWrapper<AlertAck> qw = new LambdaQueryWrapper<AlertAck>()
+                .eq(AlertAck::getStatus, "CLOSED")
+                .ge(AlertAck::getCloseTime, since);
+        if (wardId != null) {
+            qw.eq(AlertAck::getWardId, wardId);
+        }
+        qw.orderByDesc(AlertAck::getCloseTime).last("LIMIT 300");
 
         List<String> exists = new ArrayList<>();
         for (AlertItemVO item : filtered) {
             exists.add(item.getKey());
         }
-        for (Map<String, Object> row : jdbcTemplate.queryForList(sql.toString(), args.toArray())) {
-            String key = str(row.get("alert_key"));
+        for (AlertAck row : alertAckMapper.selectList(qw)) {
+            String key = str(row.getAlertKey());
             if (key.isEmpty() || exists.contains(key)) {
                 continue;
             }
-            AlertItemVO item = restore(key, str(row.get("snapshot")));
+            AlertItemVO item = restore(key, str(row.getSnapshot()));
             if (item == null) {
                 continue;
             }
             item.setArchived(true);
             item.setStatus("CLOSED");
             item.setStatusLabel("已关闭");
-            item.setCloseTime(toLocalDateTime(row.get("close_time")));
-            item.setCloseMode(str(row.get("close_mode")));
+            item.setCloseTime(row.getCloseTime());
+            item.setCloseMode(str(row.getCloseMode()));
             item.setCloseModeLabel(closeModeLabel(item.getCloseMode()));
-            item.setCloseReason(str(row.get("close_reason")));
-            item.setCloseNote(str(row.get("close_note")));
-            item.setCloseMeasures(str(row.get("close_measures")));
-            item.setBedsideVerified(toBoolean(row.get("bedside_verified")));
-            item.setCloserName(str(row.get("closer_name")));
-            item.setCloserRole(str(row.get("closer_role")));
-            item.setAssigneeName(str(row.get("assignee_name")));
-            item.setAssigneeId(toLong(row.get("assignee_id")));
-            item.setResolveTime(toLocalDateTime(row.get("resolve_time")));
+            item.setCloseReason(str(row.getCloseReason()));
+            item.setCloseNote(str(row.getCloseNote()));
+            item.setCloseMeasures(str(row.getCloseMeasures()));
+            item.setBedsideVerified(row.getBedsideVerified() != null && row.getBedsideVerified() == 1);
+            item.setCloserName(str(row.getCloserName()));
+            item.setCloserRole(str(row.getCloserRole()));
+            item.setAssigneeName(str(row.getAssigneeName()));
+            item.setAssigneeId(row.getAssigneeId());
+            item.setResolveTime(row.getResolveTime());
             item.setMinutes(0);
             filtered.add(item);
         }
@@ -690,17 +661,21 @@ public class AlertCenterService {
     private void writeLog(String key, String type, String action, String from, String to,
                           String operatorName, String role, String targetName, String channel, String note) {
         try {
-            jdbcTemplate.update(
-                    "INSERT INTO alert_action_log (hospital_id, alert_key, alert_type, action, from_status, to_status, " +
-                            "operator_id, operator_name, operator_role, target_name, channel, note) " +
-                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    TenantContext.getHospitalId() == null ? 1L : TenantContext.getHospitalId(),
-                    key, type, action, from, to,
-                    "SYSTEM".equals(role) ? null : UserContext.getUserId(),
-                    operatorName, role, targetName, channel,
-                    note == null || note.length() <= 500 ? note : note.substring(0, 500));
+            AlertActionLog logEntity = new AlertActionLog();
+            logEntity.setHospitalId(TenantContext.getHospitalId() == null ? 1L : TenantContext.getHospitalId());
+            logEntity.setAlertKey(key);
+            logEntity.setAlertType(type);
+            logEntity.setAction(action);
+            logEntity.setFromStatus(from);
+            logEntity.setToStatus(to);
+            logEntity.setOperatorId("SYSTEM".equals(role) ? null : UserContext.getUserId());
+            logEntity.setOperatorName(operatorName);
+            logEntity.setOperatorRole(role);
+            logEntity.setTargetName(targetName);
+            logEntity.setChannel(channel);
+            logEntity.setNote(note == null || note.length() <= 500 ? note : note.substring(0, 500));
+            alertActionLogMapper.insert(logEntity);
         } catch (Exception e) {
-            // 流水写失败不影响主流程，但必须能在日志里查到
             log.error("告警处置流水写入失败 key={} action={}: {}", key, action, e.getMessage());
         }
     }
@@ -709,12 +684,14 @@ public class AlertCenterService {
     private NurseTarget resolveAssignee(AlertItemVO alert, Long assigneeId) {
         if (assigneeId != null) {
             try {
-                Map<String, Object> row = jdbcTemplate.queryForMap(
-                        "SELECT id, real_name FROM nurse WHERE id = ?", assigneeId);
+                Nurse nurse = nurseMapper.selectById(assigneeId);
+                if (nurse == null || str(nurse.getRealName()).isEmpty()) {
+                    return null;
+                }
                 NurseTarget t = new NurseTarget();
-                t.id = toLong(row.get("id"));
-                t.name = str(row.get("real_name"));
-                return t.name.isEmpty() ? null : t;
+                t.id = nurse.getId();
+                t.name = nurse.getRealName();
+                return t;
             } catch (Exception e) {
                 return null;
             }
@@ -723,13 +700,20 @@ public class AlertCenterService {
             return null;
         }
         try {
-            Map<String, Object> row = jdbcTemplate.queryForMap(
-                    "SELECT n.id, n.real_name FROM nurse_patient_relation r JOIN nurse n ON n.id = r.nurse_id " +
-                            "WHERE r.patient_id = ? ORDER BY r.id DESC LIMIT 1", alert.getPatientId());
+            List<Map<String, Object>> rows = alertAckMapper.selectPrimaryNursesByPatientIds(
+                    Collections.singletonList(alert.getPatientId()));
+            if (rows == null || rows.isEmpty()) {
+                return null;
+            }
+            Map<String, Object> row = rows.get(0);
+            String name = str(row.get("real_name"));
+            if (name.isEmpty()) {
+                return null;
+            }
             NurseTarget t = new NurseTarget();
             t.id = toLong(row.get("id"));
-            t.name = str(row.get("real_name"));
-            return t.name.isEmpty() ? null : t;
+            t.name = name;
+            return t;
         } catch (Exception e) {
             return null;
         }
@@ -737,8 +721,6 @@ public class AlertCenterService {
 
     /**
      * 批量补齐患者当前的责任护士。
-     * 责任护士是「患者-护士分配关系」的事实，不依赖是否已通知；
-     * 未通知时也要展示，否则管理者看不出该通知谁。
      */
     private void fillPrimaryNurses(List<AlertItemVO> items) {
         List<Long> ids = new ArrayList<>();
@@ -753,12 +735,7 @@ public class AlertCenterService {
         Map<Long, NurseTarget> nurseMap = new HashMap<>();
         for (int start = 0; start < ids.size(); start += 500) {
             List<Long> chunk = ids.subList(start, Math.min(start + 500, ids.size()));
-            String placeholders = String.join(",", Collections.nCopies(chunk.size(), "?"));
-            List<Map<String, Object>> rows = jdbcTemplate.queryForList(
-                    "SELECT r.patient_id, n.id, n.real_name FROM nurse_patient_relation r " +
-                            "JOIN nurse n ON n.id = r.nurse_id " +
-                            "WHERE r.patient_id IN (" + placeholders + ") ORDER BY r.id DESC",
-                    chunk.toArray());
+            List<Map<String, Object>> rows = alertAckMapper.selectPrimaryNursesByPatientIds(chunk);
             for (Map<String, Object> row : rows) {
                 Long patientId = toLong(row.get("patient_id"));
                 if (patientId == null || nurseMap.containsKey(patientId)) {
@@ -783,14 +760,15 @@ public class AlertCenterService {
         }
     }
 
-    private long countClosedToday(Long wardId) {        StringBuilder sql = new StringBuilder(
-                "SELECT COUNT(*) FROM alert_ack WHERE status = 'CLOSED' AND close_time >= ? ");
-        List<Object> args = new ArrayList<>();
-        args.add(Timestamp.valueOf(LocalDate.now().atStartOfDay()));
-        appendWard(sql, args, wardId, "ward_id");
-        appendHospital(sql, args, "hospital_id");
+    private long countClosedToday(Long wardId) {
         try {
-            Long n = jdbcTemplate.queryForObject(sql.toString(), Long.class, args.toArray());
+            LambdaQueryWrapper<AlertAck> qw = new LambdaQueryWrapper<AlertAck>()
+                    .eq(AlertAck::getStatus, "CLOSED")
+                    .ge(AlertAck::getCloseTime, LocalDate.now().atStartOfDay());
+            if (wardId != null) {
+                qw.eq(AlertAck::getWardId, wardId);
+            }
+            Long n = alertAckMapper.selectCount(qw);
             return n == null ? 0 : n;
         } catch (Exception e) {
             return 0;
@@ -817,12 +795,6 @@ public class AlertCenterService {
             case "FORCE": return "强制关闭";
             default: return "已关闭";
         }
-    }
-
-    private static Boolean toBoolean(Object o) {
-        if (o == null) return null;
-        if (o instanceof Boolean) return (Boolean) o;
-        return "1".equals(String.valueOf(o)) || "true".equalsIgnoreCase(String.valueOf(o));
     }
 
     private static String durationText(long minutes) {
@@ -858,7 +830,10 @@ public class AlertCenterService {
         }
         if (patientId != null) {
             try {
-                return jdbcTemplate.queryForObject("SELECT hospital_id FROM patient WHERE id = ?", Long.class, patientId);
+                Patient patient = patientMapper.selectById(patientId);
+                if (patient != null && patient.getHospitalId() != null) {
+                    return patient.getHospitalId();
+                }
             } catch (Exception ignored) {
                 // 患者不存在时退回默认租户
             }
@@ -874,26 +849,13 @@ public class AlertCenterService {
         String role = UserContext.getRole();
         try {
             if ("SUPER_ADMIN".equals(role) || "HOSPITAL_ADMIN".equals(role)) {
-                return jdbcTemplate.queryForObject("SELECT real_name FROM sys_admin_user WHERE id = ?", String.class, userId);
+                SysAdminUser admin = adminUserMapper.selectById(userId);
+                return admin == null ? null : admin.getRealName();
             }
-            return jdbcTemplate.queryForObject("SELECT real_name FROM nurse WHERE id = ?", String.class, userId);
+            Nurse nurse = nurseMapper.selectById(userId);
+            return nurse == null ? null : nurse.getRealName();
         } catch (Exception e) {
             return "操作人#" + userId;
-        }
-    }
-
-    private static void appendWard(StringBuilder sql, List<Object> args, Long wardId, String column) {
-        if (wardId != null) {
-            sql.append(" AND ").append(column).append(" = ? ");
-            args.add(wardId);
-        }
-    }
-
-    private static void appendHospital(StringBuilder sql, List<Object> args, String column) {
-        Long hospitalId = TenantContext.getHospitalId();
-        if (hospitalId != null) {
-            sql.append(" AND ").append(column).append(" = ? ");
-            args.add(hospitalId);
         }
     }
 

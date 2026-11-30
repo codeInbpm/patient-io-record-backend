@@ -1,18 +1,32 @@
 package com.patient.io.service;
 
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.patient.io.common.BusinessException;
 import com.patient.io.common.TenantContext;
+import com.patient.io.entity.DailySummary;
+import com.patient.io.entity.InfusionRecord;
+import com.patient.io.entity.IntakeRecord;
+import com.patient.io.entity.OutputRecord;
+import com.patient.io.entity.RecordCorrectionRequest;
+import com.patient.io.entity.ShiftHandover;
+import com.patient.io.mapper.DailySummaryMapper;
+import com.patient.io.mapper.InfusionRecordMapper;
+import com.patient.io.mapper.IntakeRecordMapper;
+import com.patient.io.mapper.OutputRecordMapper;
+import com.patient.io.mapper.PatientOverviewMapper;
+import com.patient.io.mapper.RecordCorrectionRequestMapper;
+import com.patient.io.mapper.ShiftHandoverMapper;
+import com.patient.io.vo.PatientWithWardVO;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 
 import java.math.BigDecimal;
-import java.sql.Date;
-import java.sql.Timestamp;
+import java.time.Duration;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -28,176 +42,163 @@ import java.util.Map;
 public class PatientOverviewService {
 
     @Autowired
-    private JdbcTemplate jdbcTemplate;
+    private PatientOverviewMapper patientOverviewMapper;
+
+    @Autowired
+    private DailySummaryMapper dailySummaryMapper;
+
+    @Autowired
+    private InfusionRecordMapper infusionRecordMapper;
+
+    @Autowired
+    private ShiftHandoverMapper shiftHandoverMapper;
+
+    @Autowired
+    private RecordCorrectionRequestMapper recordCorrectionRequestMapper;
+
+    @Autowired
+    private IntakeRecordMapper intakeRecordMapper;
+
+    @Autowired
+    private OutputRecordMapper outputRecordMapper;
 
     public Map<String, Object> overview(Long patientId) {
-        List<Map<String, Object>> patients = jdbcTemplate.queryForList(
-                "SELECT p.*, w.ward_name, w.building FROM patient p LEFT JOIN ward w ON p.ward_id = w.id WHERE p.id = ?",
-                patientId);
-        if (patients.isEmpty()) {
+        PatientWithWardVO patient = patientOverviewMapper.selectPatientWithWard(patientId);
+        if (patient == null) {
             throw new BusinessException("患者不存在或已出院归档");
         }
-        Map<String, Object> patient = patients.get(0);
 
         // 租户兜底：非超管只能看本院患者
         Long hospitalId = TenantContext.getHospitalId();
-        if (hospitalId != null && !hospitalId.equals(toLong(patient.get("hospital_id")))) {
+        if (hospitalId != null && !hospitalId.equals(patient.getHospitalId())) {
             throw new BusinessException(403, "无权查看其他医院的患者");
         }
 
         Map<String, Object> result = new LinkedHashMap<>();
         Map<String, Object> base = new LinkedHashMap<>();
-        base.put("id", toLong(patient.get("id")));
-        base.put("patientName", patient.get("patient_name"));
-        base.put("bedNo", patient.get("bed_no"));
-        base.put("hospitalNo", patient.get("hospital_no"));
-        base.put("gender", toLong(patient.get("gender")));
-        base.put("age", patient.get("age"));
-        base.put("wardId", toLong(patient.get("ward_id")));
-        base.put("wardName", patient.get("ward_name"));
-        base.put("building", patient.get("building"));
-        base.put("diagnosis", patient.get("diagnosis"));
-        base.put("nursingLevel", patient.get("nursing_level"));
-        base.put("admissionDate", toDateStr(patient.get("admission_date")));
-        base.put("weight", patient.get("weight"));
-        base.put("drainageTubes", patient.get("drainage_tubes"));
-        base.put("status", toLong(patient.get("status")));
+        base.put("id", patient.getId());
+        base.put("patientName", patient.getPatientName());
+        base.put("bedNo", patient.getBedNo());
+        base.put("hospitalNo", patient.getHospitalNo());
+        base.put("gender", patient.getGender() == null ? null : patient.getGender().longValue());
+        base.put("age", patient.getAge());
+        base.put("wardId", patient.getWardId());
+        base.put("wardName", patient.getWardName());
+        base.put("building", patient.getBuilding());
+        base.put("diagnosis", patient.getDiagnosis());
+        base.put("nursingLevel", patient.getNursingLevel());
+        base.put("admissionDate", patient.getAdmissionDate() == null ? null : patient.getAdmissionDate().toString());
+        base.put("weight", patient.getWeight());
+        base.put("drainageTubes", patient.getDrainageTubes());
+        base.put("status", patient.getStatus() == null ? null : patient.getStatus().longValue());
         result.put("patient", base);
 
         // 责任护士
-        List<Map<String, Object>> nurses = jdbcTemplate.queryForList(
-                "SELECT n.real_name, n.phone FROM nurse_patient_relation r JOIN nurse n ON r.nurse_id = n.id " +
-                        "WHERE r.patient_id = ?", patientId);
-        List<String> nurseNames = new ArrayList<>();
-        for (Map<String, Object> n : nurses) {
-            if (n.get("real_name") != null) {
-                nurseNames.add(String.valueOf(n.get("real_name")));
-            }
+        List<String> nurseNames = patientOverviewMapper.selectResponsibleNurseNames(patientId);
+        if (nurseNames == null) {
+            nurseNames = Collections.emptyList();
         }
         result.put("nurses", nurseNames);
         result.put("assigned", !nurseNames.isEmpty());
 
         // 近 7 天出入量
-        List<Map<String, Object>> summaries = jdbcTemplate.queryForList(
-                "SELECT record_date, total_intake, total_output, net_balance, urine_output, is_abnormal " +
-                        "FROM daily_summary WHERE patient_id = ? AND record_date >= ? ORDER BY record_date ASC",
-                patientId, Date.valueOf(LocalDate.now().minusDays(6)));
+        List<DailySummary> summaries = dailySummaryMapper.selectList(new LambdaQueryWrapper<DailySummary>()
+                .eq(DailySummary::getPatientId, patientId)
+                .ge(DailySummary::getRecordDate, LocalDate.now().minusDays(6))
+                .orderByAsc(DailySummary::getRecordDate));
         List<Map<String, Object>> trend = new ArrayList<>();
-        for (Map<String, Object> s : summaries) {
+        for (DailySummary s : summaries) {
             Map<String, Object> point = new LinkedHashMap<>();
-            point.put("date", toDateStr(s.get("record_date")));
-            point.put("intake", s.get("total_intake"));
-            point.put("output", s.get("total_output"));
-            point.put("net", s.get("net_balance"));
-            point.put("urine", s.get("urine_output"));
-            point.put("abnormal", toLong(s.get("is_abnormal")));
+            point.put("date", s.getRecordDate() == null ? null : s.getRecordDate().toString());
+            point.put("intake", s.getTotalIntake());
+            point.put("output", s.getTotalOutput());
+            point.put("net", s.getNetBalance());
+            point.put("urine", s.getUrineOutput());
+            point.put("abnormal", s.getIsAbnormal() == null ? null : s.getIsAbnormal().longValue());
             trend.add(point);
         }
         result.put("trend", trend);
 
         Map<String, Object> today = new LinkedHashMap<>();
         if (!summaries.isEmpty()) {
-            Map<String, Object> last = summaries.get(summaries.size() - 1);
-            today.put("date", toDateStr(last.get("record_date")));
-            today.put("intake", last.get("total_intake"));
-            today.put("output", last.get("total_output"));
-            today.put("net", last.get("net_balance"));
-            today.put("urine", last.get("urine_output"));
-            today.put("abnormal", toLong(last.get("is_abnormal")));
+            DailySummary last = summaries.get(summaries.size() - 1);
+            today.put("date", last.getRecordDate() == null ? null : last.getRecordDate().toString());
+            today.put("intake", last.getTotalIntake());
+            today.put("output", last.getTotalOutput());
+            today.put("net", last.getNetBalance());
+            today.put("urine", last.getUrineOutput());
+            today.put("abnormal", last.getIsAbnormal() == null ? null : last.getIsAbnormal().longValue());
         }
         result.put("today", today);
 
-        // 在滴补液
-        List<Map<String, Object>> infusions = jdbcTemplate.queryForList(
-                "SELECT id, capacity, usage_type, start_time, estimated_end_time, nurse_name " +
-                        "FROM infusion_record WHERE patient_id = ? AND status = 'INFUSING' AND is_deleted = 0 " +
-                        "ORDER BY estimated_end_time ASC", patientId);
+        // 在滴补液（@TableLogic 自动追加 is_deleted = 0）
+        List<InfusionRecord> infusions = infusionRecordMapper.selectList(new LambdaQueryWrapper<InfusionRecord>()
+                .eq(InfusionRecord::getPatientId, patientId)
+                .eq(InfusionRecord::getStatus, "INFUSING")
+                .orderByAsc(InfusionRecord::getEstimatedEndTime));
         List<Map<String, Object>> infusionList = new ArrayList<>();
-        for (Map<String, Object> i : infusions) {
+        for (InfusionRecord i : infusions) {
             Map<String, Object> item = new LinkedHashMap<>();
-            item.put("id", toLong(i.get("id")));
-            item.put("capacity", i.get("capacity"));
-            item.put("usageType", i.get("usage_type"));
-            item.put("startTime", toStr(i.get("start_time")));
-            item.put("estimatedEndTime", toStr(i.get("estimated_end_time")));
-            item.put("nurseName", i.get("nurse_name"));
-            LocalDateTime end = toLocal(i.get("estimated_end_time"));
-            item.put("remainingMinutes", end == null ? null : java.time.Duration.between(LocalDateTime.now(), end).toMinutes());
+            item.put("id", i.getId());
+            item.put("capacity", i.getCapacity());
+            item.put("usageType", i.getUsageType());
+            item.put("startTime", formatLocalDateTime(i.getStartTime()));
+            item.put("estimatedEndTime", formatLocalDateTime(i.getEstimatedEndTime()));
+            item.put("nurseName", i.getNurseName());
+            LocalDateTime end = i.getEstimatedEndTime();
+            item.put("remainingMinutes", end == null ? null : Duration.between(LocalDateTime.now(), end).toMinutes());
             infusionList.add(item);
         }
         result.put("infusions", infusionList);
 
         // 最近 3 次交班（本病区）
-        Long wardId = toLong(patient.get("ward_id"));
-        List<Map<String, Object>> handovers = jdbcTemplate.queryForList(
-                "SELECT id, shift_date, shift_type, status, submit_by_name, submit_time, receiver_name, receive_time, memo, report_text " +
-                        "FROM shift_handover WHERE ward_id = ? ORDER BY shift_date DESC, id DESC LIMIT 3", wardId);
+        Long wardId = patient.getWardId();
+        List<ShiftHandover> handovers = wardId == null ? Collections.emptyList()
+                : shiftHandoverMapper.selectList(new LambdaQueryWrapper<ShiftHandover>()
+                .eq(ShiftHandover::getWardId, wardId)
+                .orderByDesc(ShiftHandover::getShiftDate, ShiftHandover::getId)
+                .last("LIMIT 3"));
         List<Map<String, Object>> handoverList = new ArrayList<>();
-        for (Map<String, Object> h : handovers) {
+        for (ShiftHandover h : handovers) {
             Map<String, Object> item = new LinkedHashMap<>();
-            item.put("id", toLong(h.get("id")));
-            item.put("shiftDate", toDateStr(h.get("shift_date")));
-            item.put("shiftType", h.get("shift_type"));
-            item.put("status", h.get("status"));
-            item.put("submitByName", h.get("submit_by_name"));
-            item.put("submitTime", toStr(h.get("submit_time")));
-            item.put("receiverName", h.get("receiver_name"));
-            item.put("receiveTime", toStr(h.get("receive_time")));
-            String memo = h.get("memo") == null ? "" : String.valueOf(h.get("memo"));
+            item.put("id", h.getId());
+            item.put("shiftDate", h.getShiftDate() == null ? null : h.getShiftDate().toString());
+            item.put("shiftType", h.getShiftType());
+            item.put("status", h.getStatus());
+            item.put("submitByName", h.getSubmitByName());
+            item.put("submitTime", formatLocalDateTime(h.getSubmitTime()));
+            item.put("receiverName", h.getReceiverName());
+            item.put("receiveTime", formatLocalDateTime(h.getReceiveTime()));
+            String memo = h.getMemo() == null ? "" : h.getMemo();
             item.put("memo", memo.length() > 80 ? memo.substring(0, 80) + "…" : memo);
             handoverList.add(item);
         }
         result.put("handovers", handoverList);
 
         // 未处理反馈
-        Integer pending = jdbcTemplate.queryForObject(
-                "SELECT COUNT(*) FROM record_correction_request WHERE patient_id = ? AND status = 'PENDING'", Integer.class, patientId);
-        result.put("pendingFeedback", pending == null ? 0 : pending);
+        Long pending = recordCorrectionRequestMapper.selectCount(new LambdaQueryWrapper<RecordCorrectionRequest>()
+                .eq(RecordCorrectionRequest::getPatientId, patientId)
+                .eq(RecordCorrectionRequest::getStatus, "PENDING"));
+        result.put("pendingFeedback", pending == null ? 0 : pending.intValue());
 
         // 今日记录条数
-        Integer intakeCount = jdbcTemplate.queryForObject(
-                "SELECT COUNT(*) FROM intake_record WHERE patient_id = ? AND record_date = ?",
-                Integer.class, patientId, Date.valueOf(LocalDate.now()));
-        Integer outputCount = jdbcTemplate.queryForObject(
-                "SELECT COUNT(*) FROM output_record WHERE patient_id = ? AND record_date = ?",
-                Integer.class, patientId, Date.valueOf(LocalDate.now()));
+        LocalDate nowDate = LocalDate.now();
+        Long intakeCount = intakeRecordMapper.selectCount(new LambdaQueryWrapper<IntakeRecord>()
+                .eq(IntakeRecord::getPatientId, patientId)
+                .eq(IntakeRecord::getRecordDate, nowDate));
+        Long outputCount = outputRecordMapper.selectCount(new LambdaQueryWrapper<OutputRecord>()
+                .eq(OutputRecord::getPatientId, patientId)
+                .eq(OutputRecord::getRecordDate, nowDate));
         Map<String, Object> recordCount = new LinkedHashMap<>();
-        recordCount.put("intake", intakeCount == null ? 0 : intakeCount);
-        recordCount.put("output", outputCount == null ? 0 : outputCount);
+        recordCount.put("intake", intakeCount == null ? 0 : intakeCount.intValue());
+        recordCount.put("output", outputCount == null ? 0 : outputCount.intValue());
         result.put("recordCount", recordCount);
 
         return result;
     }
 
-    private static Long toLong(Object o) {
-        if (o == null) return null;
-        if (o instanceof Number) return ((Number) o).longValue();
-        try {
-            return Long.valueOf(String.valueOf(o));
-        } catch (NumberFormatException e) {
-            return null;
-        }
-    }
-
-    private static String toDateStr(Object o) {
-        if (o == null) return null;
-        if (o instanceof Date) return ((Date) o).toLocalDate().toString();
-        String s = String.valueOf(o);
-        return s.length() >= 10 ? s.substring(0, 10) : s;
-    }
-
-    private static String toStr(Object o) {
-        if (o == null) return null;
-        if (o instanceof Timestamp) {
-            return ((Timestamp) o).toLocalDateTime().toString().replace('T', ' ');
-        }
-        return String.valueOf(o);
-    }
-
-    private static LocalDateTime toLocal(Object o) {
-        if (o == null) return null;
-        if (o instanceof Timestamp) return ((Timestamp) o).toLocalDateTime();
-        return null;
+    private static String formatLocalDateTime(LocalDateTime dt) {
+        return dt == null ? null : dt.toString().replace('T', ' ');
     }
 
     /** 供前端格式化使用 */
