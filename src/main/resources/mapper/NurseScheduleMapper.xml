@@ -42,10 +42,12 @@
                s.bed_range,
                g.bed_start,
                g.bed_end,
-               d.is_work_shift
+               d.is_work_shift,
+               n.role AS nurse_role
         FROM nurse_schedule s
         LEFT JOIN ward_duty_group g ON g.id = s.duty_group_id
         LEFT JOIN shift_definition d ON d.shift_code = s.shift_code AND d.hospital_id = 0
+        LEFT JOIN nurse n ON n.id = s.nurse_id
         WHERE s.ward_id = #{wardId}
           AND s.schedule_date = #{scheduleDate}
     </select>

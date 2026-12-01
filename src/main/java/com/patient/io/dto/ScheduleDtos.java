@@ -90,5 +90,12 @@ public final class ScheduleDtos {
         private String scheduleDate; // 默认今天
         /** 是否先清空该病区现有床位分配再按排班重建，默认 true */
         private Boolean replaceAll;
+        /**
+         * 同步模式：
+         * - DAY（默认）：白班4组分床（按各责任组 bed_range 分配，排除主班/护士长/护理员）
+         * - EVENING：傍晚全区接管（17:00-19:30，日七为主 + 两头班辅助，接管全病区所有床位）
+         * - NIGHT：夜班全区值守（19:30-次日07:30，夜班为主 + 两头班辅助，接管全病区所有床位）
+         */
+        private String syncMode;
     }
 }

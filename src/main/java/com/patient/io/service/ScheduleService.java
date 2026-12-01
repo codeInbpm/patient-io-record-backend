@@ -568,43 +568,81 @@ public class ScheduleService {
         }
 
         Long assignBy = UserContext.getUserId() != null ? UserContext.getUserId() : 1L;
+        String syncMode = isBlank(dto.getSyncMode()) ? "DAY" : dto.getSyncMode().trim().toUpperCase();
         int nurseCount = 0;
         int bedBoundCount = 0;
         int patientBoundCount = 0;
 
-        for (Map<String, Object> r : dutyRows) {
-            if (toInt(r.get("is_work_shift")) != 1) {
-                continue;
+        // 统筹/行政/生活照护岗不参与一线包床（主班负责医嘱与统筹，护士长负责管理，护理员负责生活照护）
+        Set<String> nonBedRoles = new HashSet<>(Arrays.asList("PRIMARY_DUTY", "HEAD_NURSE", "CARE_WORKER"));
+
+        if ("EVENING".equals(syncMode) || "NIGHT".equals(syncMode)) {
+            // S2: 傍晚(17:00-19:30 日七主+两头辅) / 夜间(19:30-07:30 夜班主+两头辅) 全病区接管模式
+            Set<String> targetShiftCodes = "EVENING".equals(syncMode)
+                    ? new HashSet<>(Arrays.asList("DAY_7", "SPLIT", "ELEVEN_7"))
+                    : new HashSet<>(Arrays.asList("NIGHT", "SPLIT"));
+            for (Map<String, Object> r : dutyRows) {
+                if (toInt(r.get("is_work_shift")) != 1) continue;
+                String role = r.get("nurse_role") != null ? String.valueOf(r.get("nurse_role")) : "";
+                if (nonBedRoles.contains(role)) continue;
+                String sc = r.get("shift_code") != null ? String.valueOf(r.get("shift_code")).trim().toUpperCase() : "";
+                if (!targetShiftCodes.contains(sc)) continue;
+
+                Long nurseId = toLong(r.get("nurse_id"));
+                boolean any = false;
+                for (Bed b : beds) {
+                    Long patientId = bedToPatient.get(b.getId());
+                    int rows = nurseScheduleMapper.upsertNursePatientRelation(
+                            hospitalId == null ? 1L : hospitalId, nurseId, wardId, patientId, b.getId(), assignBy);
+                    if (rows > 0) {
+                        bedBoundCount++;
+                        if (patientId != null) patientBoundCount++;
+                        any = true;
+                    }
+                }
+                if (any) nurseCount++;
             }
-            int[] range = resolveRange(r.get("bed_range"), r.get("bed_start"), r.get("bed_end"));
-            if (range == null) {
-                continue;
-            }
-            Long nurseId = toLong(r.get("nurse_id"));
-            boolean any = false;
-            for (int num = range[0]; num <= range[1]; num++) {
-                Long bedId = bedNumToId.get(num);
-                if (bedId == null) {
+        } else {
+            // 白班 4 组分床模式：按排班表责任组床号范围分配，排除主班/护士长/护理员
+            for (Map<String, Object> r : dutyRows) {
+                if (toInt(r.get("is_work_shift")) != 1) {
                     continue;
                 }
-                Long patientId = bedToPatient.get(bedId);
-                int rows = nurseScheduleMapper.upsertNursePatientRelation(
-                        hospitalId == null ? 1L : hospitalId, nurseId, wardId, patientId, bedId, assignBy);
-                if (rows > 0) {
-                    bedBoundCount++;
-                    if (patientId != null) {
-                        patientBoundCount++;
-                    }
-                    any = true;
+                String role = r.get("nurse_role") != null ? String.valueOf(r.get("nurse_role")) : "";
+                if (nonBedRoles.contains(role)) {
+                    continue;
                 }
-            }
-            if (any) {
-                nurseCount++;
+                int[] range = resolveRange(r.get("bed_range"), r.get("bed_start"), r.get("bed_end"));
+                if (range == null) {
+                    continue;
+                }
+                Long nurseId = toLong(r.get("nurse_id"));
+                boolean any = false;
+                for (int num = range[0]; num <= range[1]; num++) {
+                    Long bedId = bedNumToId.get(num);
+                    if (bedId == null) {
+                        continue;
+                    }
+                    Long patientId = bedToPatient.get(bedId);
+                    int rows = nurseScheduleMapper.upsertNursePatientRelation(
+                            hospitalId == null ? 1L : hospitalId, nurseId, wardId, patientId, bedId, assignBy);
+                    if (rows > 0) {
+                        bedBoundCount++;
+                        if (patientId != null) {
+                            patientBoundCount++;
+                        }
+                        any = true;
+                    }
+                }
+                if (any) {
+                    nurseCount++;
+                }
             }
         }
 
         Map<String, Object> res = new LinkedHashMap<>();
         res.put("scheduleDate", date.toString());
+        res.put("syncMode", syncMode);
         res.put("nurseCount", nurseCount);
         res.put("bedBoundCount", bedBoundCount);
         res.put("patientBoundCount", patientBoundCount);
@@ -626,33 +664,33 @@ public class ScheduleService {
         switch (code) {
             case "DAY_7":
                 nextDate = date;
-                nextShifts = Arrays.asList("NIGHT", "SPLIT");
-                handoverRule = "19:30 交接给当日夜班";
+                nextShifts = Collections.singletonList("NIGHT");
+                handoverRule = "19:30 全部交接给当日夜班（两头班辅助至 22:30）";
                 break;
             case "NIGHT":
                 nextDate = date.plusDays(1);
-                nextShifts = Arrays.asList("DAY_7", "DAY", "MORNING");
-                handoverRule = "次日 07:30 交接给次日日七班 / 日班 / 早班";
+                nextShifts = Arrays.asList("DAY", "DAY_7", "MORNING");
+                handoverRule = "次日 07:30 交接给次日白班 4 组 / 日七班 / 早班";
                 break;
             case "DAY":
                 nextDate = date;
-                nextShifts = Arrays.asList("ELEVEN_7", "SPLIT", "NIGHT");
-                handoverRule = "11:30 交接给十一七；17:00 交接给两头班 / 夜班";
+                nextShifts = Arrays.asList("DAY_7", "SPLIT", "ELEVEN_7");
+                handoverRule = "17:00 交接给日七班（主接管全病区）+ 两头班（辅助）";
                 break;
             case "SPLIT":
                 nextDate = date;
-                nextShifts = Arrays.asList("NIGHT", "DAY_7", "DAY");
-                handoverRule = "22:30 交接给夜班；次日 07:30 交接给次日日七班 / 日班";
+                nextShifts = Arrays.asList("NIGHT", "DAY", "DAY_7");
+                handoverRule = "22:30 辅助结束交夜班；次日 07:30 交次日白班";
                 break;
             case "MORNING":
                 nextDate = date;
-                nextShifts = Arrays.asList("ELEVEN_7", "SPLIT");
-                handoverRule = "15:30 交接给在岗中班 / 两头班";
+                nextShifts = Arrays.asList("DAY_7", "ELEVEN_7", "SPLIT");
+                handoverRule = "15:30 交接给在岗日七 / 十一七 / 两头班";
                 break;
             case "ELEVEN_7":
                 nextDate = date;
-                nextShifts = Arrays.asList("NIGHT", "SPLIT");
-                handoverRule = "19:30 交接给当日夜班";
+                nextShifts = Collections.singletonList("NIGHT");
+                handoverRule = "19:30 全部交接给当日夜班";
                 break;
             default:
                 nextDate = date;
