@@ -44,11 +44,21 @@ public interface RbacService {
     /** 某角色的权限码 */
     List<String> rolePermissions(Long roleId);
 
+    /** 某角色在指定医院视图下的权限码（内置角色优先取医院级覆盖） */
+    default List<String> rolePermissions(Long roleId, Long hospitalId) {
+        return rolePermissions(roleId);
+    }
+
     /** 新建 / 编辑自建角色 */
     Map<String, Object> saveRole(Long hospitalId, RbacDtos.RoleSave dto);
 
-    /** 保存角色权限（内置角色拒绝） */
+    /** 保存角色权限（内置 SUPER_ADMIN / HOSPITAL_ADMIN 拒绝，其余内置角色按医院隔离覆盖） */
     void saveRolePermissions(Long roleId, List<String> permCodes);
+
+    /** 在指定医院视图下保存角色权限 */
+    default void saveRolePermissions(Long roleId, List<String> permCodes, Long hospitalId) {
+        saveRolePermissions(roleId, permCodes);
+    }
 
     void toggleRoleStatus(Long roleId, int status);
 

@@ -76,7 +76,10 @@ public class AuthInterceptor implements HandlerInterceptor {
 
         // 核心：设置多租户上下文
         applyTenantContext(request, role, tokenHospitalId);
-        applyScopeContext(UserContext.getUserType(), userId);
+        // 小程序端 Token 的 userId 是 sys_user.id 而非 nurse.id，不按后台 RBAC 注入 ScopeContext
+        if (!UserContext.isMiniapp()) {
+            applyScopeContext(UserContext.getUserType(), userId);
+        }
 
         if ("HOSPITAL_ADMIN".equals(role) && TenantContext.getHospitalId() == null) {
             sendForbidden(response, "当前管理员未绑定任何医院");
@@ -129,7 +132,9 @@ public class AuthInterceptor implements HandlerInterceptor {
             UserContext.set(new UserContext.CurrentUserInfo(
                     uid, (String) claims.get("openid"), role, (String) claims.get("utype")));
             applyTenantContext(request, role, tokenHospitalId);
-            applyScopeContext(UserContext.getUserType(), uid);
+            if (!UserContext.isMiniapp()) {
+                applyScopeContext(UserContext.getUserType(), uid);
+            }
         } catch (Exception ignored) {
             // 匿名访问字典时 Token 异常不影响查询
         }

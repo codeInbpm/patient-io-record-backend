@@ -38,15 +38,44 @@
 
     <select id="selectRolesWithCounts" resultType="java.util.LinkedHashMap">
         SELECT r.*,
-               (SELECT COUNT(1) FROM sys_role_permission rp WHERE rp.role_id = r.id) AS perm_count,
-               (SELECT COUNT(1) FROM sys_user_role ur WHERE ur.role_id = r.id AND ur.status = 1) AS user_count
+               h.hospital_name,
+               <choose>
+                   <when test="hospitalId != null and hospitalId > 0">
+                       CASE
+                           WHEN r.builtin = 1 AND EXISTS (
+                               SELECT 1 FROM sys_hospital_role_permission hrp
+                               WHERE hrp.hospital_id = #{hospitalId} AND hrp.role_id = r.id
+                           ) THEN (
+                               SELECT COUNT(1) FROM sys_hospital_role_permission hrp
+                               WHERE hrp.hospital_id = #{hospitalId} AND hrp.role_id = r.id AND hrp.perm_code != '__EMPTY__'
+                           )
+                           ELSE (SELECT COUNT(1) FROM sys_role_permission rp WHERE rp.role_id = r.id)
+                       END AS perm_count,
+                   </when>
+                   <otherwise>
+                       (SELECT COUNT(1) FROM sys_role_permission rp WHERE rp.role_id = r.id) AS perm_count,
+                   </otherwise>
+               </choose>
+               (SELECT COUNT(1)
+                FROM sys_user_role ur
+                WHERE ur.role_id = r.id
+                  AND ur.status = 1
+                  <if test="hospitalId != null and hospitalId > 0">
+                      AND ur.hospital_id = #{hospitalId}
+                  </if>
+               ) AS user_count
         FROM sys_role r
-        WHERE (
-            r.hospital_id = 0
-            <if test="hospitalId != null and hospitalId > 0">
-                OR r.hospital_id = #{hospitalId}
-            </if>
-        )
+        LEFT JOIN hospital h ON h.id = r.hospital_id
+        <where>
+            <choose>
+                <when test="hospitalId != null and hospitalId > 0">
+                    (r.hospital_id = #{hospitalId} OR (r.hospital_id = 0 AND r.role_code != 'SUPER_ADMIN'))
+                </when>
+                <otherwise>
+                    r.hospital_id = 0
+                </otherwise>
+            </choose>
+        </where>
         ORDER BY r.hospital_id, r.sort_order, r.id
     </select>
 

@@ -5,13 +5,16 @@ import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.patient.io.common.BusinessException;
 import com.patient.io.common.TenantContext;
 import com.patient.io.common.UserContext;
+import com.patient.io.dto.RbacDtos;
 import com.patient.io.entity.SysAdminUser;
 import com.patient.io.entity.SysAuditLog;
+import com.patient.io.entity.SysHospitalRolePermission;
 import com.patient.io.entity.SysRole;
 import com.patient.io.mapper.NurseMapper;
 import com.patient.io.mapper.RbacQueryMapper;
 import com.patient.io.mapper.SysAdminUserMapper;
 import com.patient.io.mapper.SysAuditLogMapper;
+import com.patient.io.mapper.SysHospitalRolePermissionMapper;
 import com.patient.io.mapper.SysPermissionMapper;
 import com.patient.io.mapper.SysRoleMapper;
 import com.patient.io.mapper.SysRolePermissionMapper;
@@ -36,6 +39,7 @@ class RbacServiceMigrationTest {
     @Mock private SysRoleMapper roleMapper;
     @Mock private SysPermissionMapper permissionMapper;
     @Mock private SysRolePermissionMapper rolePermissionMapper;
+    @Mock private SysHospitalRolePermissionMapper hospitalRolePermissionMapper;
     @Mock private SysUserRoleMapper userRoleMapper;
     @Mock private SysAdminUserMapper adminUserMapper;
     @Mock private NurseMapper nurseMapper;
@@ -156,5 +160,159 @@ class RbacServiceMigrationTest {
         Map<String, Object> res = rbacService.listAuditLogs("admin", "ROLE_SAVE", "SUCCESS", "2026-11-01", "2026-11-30", 1, 20);
         assertEquals(1L, res.get("total"));
         assertEquals(1, ((List<?>) res.get("list")).size());
+    }
+
+    @Test
+    void saveRole_superAdminCanCreatePlatformOrHospitalRoleWithoutTenant() {
+        UserContext.set(new UserContext.CurrentUserInfo(1L, "admin", "SUPER_ADMIN", "ADMIN"));
+        when(roleMapper.selectOne(any(LambdaQueryWrapper.class))).thenReturn(null);
+        doAnswer(inv -> {
+            SysRole r = inv.getArgument(0);
+            r.setId(101L);
+            return 1;
+        }).when(roleMapper).insert(any(SysRole.class));
+
+        RbacDtos.RoleSave platformDto = new RbacDtos.RoleSave();
+        platformDto.setRoleCode("PLAT_QA");
+        platformDto.setRoleName("平台质控");
+        platformDto.setHospitalId(0L);
+        Map<String, Object> savedPlatform = rbacService.saveRole(null, platformDto);
+        assertEquals(0L, savedPlatform.get("hospitalId"));
+
+        RbacDtos.RoleSave hospDto = new RbacDtos.RoleSave();
+        hospDto.setRoleCode("HOSP2_CLERK");
+        hospDto.setRoleName("二院文员");
+        hospDto.setHospitalId(2L);
+        Map<String, Object> savedHosp = rbacService.saveRole(null, hospDto);
+        assertEquals(2L, savedHosp.get("hospitalId"));
+    }
+
+    @Test
+    void saveRole_hospitalAdminForcedToOwnTenantAndBlockedFromAllScope() {
+        UserContext.set(new UserContext.CurrentUserInfo(2L, "h1admin", "HOSPITAL_ADMIN", "ADMIN"));
+        TenantContext.setHospitalId(1L);
+
+        RbacDtos.RoleSave badScope = new RbacDtos.RoleSave();
+        badScope.setRoleCode("H1_BAD");
+        badScope.setRoleName("越权范围");
+        badScope.setDataScope("ALL");
+        assertThrows(BusinessException.class, () -> rbacService.saveRole(1L, badScope));
+
+        when(roleMapper.selectOne(any(LambdaQueryWrapper.class))).thenReturn(null);
+        doAnswer(inv -> {
+            SysRole r = inv.getArgument(0);
+            r.setId(201L);
+            return 1;
+        }).when(roleMapper).insert(any(SysRole.class));
+
+        RbacDtos.RoleSave dto = new RbacDtos.RoleSave();
+        dto.setRoleCode("H1_NURSE_LEAD");
+        dto.setRoleName("一院组长");
+        dto.setHospitalId(2L); // 试图越权指定二院
+        dto.setDataScope("WARD");
+        Map<String, Object> saved = rbacService.saveRole(1L, dto);
+        assertEquals(1L, saved.get("hospitalId"));
+    }
+
+    @Test
+    void listRoles_hospitalAdminAlwaysIsolatedToOwnTenant() {
+        UserContext.set(new UserContext.CurrentUserInfo(2L, "h1admin", "HOSPITAL_ADMIN", "ADMIN"));
+        TenantContext.setHospitalId(1L);
+        when(rbacQueryMapper.selectRolesWithCounts(1L)).thenReturn(Collections.emptyList());
+
+        rbacService.listRoles(2L);
+        verify(rbacQueryMapper).selectRolesWithCounts(1L);
+        verify(rbacQueryMapper, never()).selectRolesWithCounts(2L);
+    }
+
+    @Test
+    void deleteRole_hospitalAdminCannotDeleteBuiltinOrOtherHospitalRole() {
+        UserContext.set(new UserContext.CurrentUserInfo(2L, "h1admin", "HOSPITAL_ADMIN", "ADMIN"));
+        TenantContext.setHospitalId(1L);
+
+        SysRole builtinRole = new SysRole();
+        builtinRole.setId(3L);
+        builtinRole.setRoleCode("HEAD_NURSE");
+        builtinRole.setBuiltin(1);
+        builtinRole.setHospitalId(0L);
+        when(roleMapper.selectById(3L)).thenReturn(builtinRole);
+        assertThrows(BusinessException.class, () -> rbacService.deleteRole(3L, true));
+
+        SysRole otherHospRole = new SysRole();
+        otherHospRole.setId(9L);
+        otherHospRole.setRoleCode("H2_CUSTOM");
+        otherHospRole.setBuiltin(0);
+        otherHospRole.setHospitalId(2L);
+        when(roleMapper.selectById(9L)).thenReturn(otherHospRole);
+        assertThrows(BusinessException.class, () -> rbacService.deleteRole(9L, true));
+    }
+
+    @Test
+    void saveRolePermissions_hospitalAdminCanAssignHospitalViewButNotHospitalManage() {
+        UserContext.set(new UserContext.CurrentUserInfo(2L, "h1admin", "HOSPITAL_ADMIN", "ADMIN"));
+        TenantContext.setHospitalId(1L);
+
+        SysRole role = new SysRole();
+        role.setId(30L);
+        role.setRoleCode("H1_SUB_ADMIN");
+        role.setRoleName("一院2号管理");
+        role.setBuiltin(0);
+        role.setHospitalId(1L);
+        when(roleMapper.selectById(30L)).thenReturn(role);
+        when(permissionMapper.selectCount(any(LambdaQueryWrapper.class))).thenReturn(2L);
+        when(rolePermissionMapper.selectList(any(LambdaQueryWrapper.class))).thenReturn(Collections.emptyList());
+
+        assertDoesNotThrow(() -> rbacService.saveRolePermissions(30L, Arrays.asList("dashboard:view", "hospital:view")));
+
+        assertThrows(BusinessException.class,
+                () -> rbacService.saveRolePermissions(30L, Arrays.asList("dashboard:view", "hospital:manage")));
+    }
+
+    @Test
+    void saveRolePermissions_blocksBuiltinSuperAdminAndHospitalAdmin() {
+        UserContext.set(new UserContext.CurrentUserInfo(1L, "admin", "SUPER_ADMIN", "ADMIN"));
+
+        SysRole superRole = new SysRole();
+        superRole.setId(1L);
+        superRole.setRoleCode("SUPER_ADMIN");
+        superRole.setBuiltin(1);
+        superRole.setHospitalId(0L);
+        when(roleMapper.selectById(1L)).thenReturn(superRole);
+        assertThrows(BusinessException.class,
+                () -> rbacService.saveRolePermissions(1L, Collections.singletonList("dashboard:view"), 0L));
+
+        SysRole hospAdminRole = new SysRole();
+        hospAdminRole.setId(2L);
+        hospAdminRole.setRoleCode("HOSPITAL_ADMIN");
+        hospAdminRole.setBuiltin(1);
+        hospAdminRole.setHospitalId(0L);
+        when(roleMapper.selectById(2L)).thenReturn(hospAdminRole);
+        assertThrows(BusinessException.class,
+                () -> rbacService.saveRolePermissions(2L, Collections.singletonList("dashboard:view"), 1L));
+    }
+
+    @Test
+    void saveRolePermissions_hospitalAdminOverridesBuiltinRoleIsolatedToHospital() {
+        UserContext.set(new UserContext.CurrentUserInfo(2L, "h1admin", "HOSPITAL_ADMIN", "ADMIN"));
+        TenantContext.setHospitalId(1L);
+
+        SysRole nursingDir = new SysRole();
+        nursingDir.setId(3L);
+        nursingDir.setRoleCode("NURSING_DIRECTOR");
+        nursingDir.setRoleName("护理部 / 质控");
+        nursingDir.setBuiltin(1);
+        nursingDir.setHospitalId(0L);
+        when(roleMapper.selectById(3L)).thenReturn(nursingDir);
+        when(permissionMapper.selectCount(any(LambdaQueryWrapper.class))).thenReturn(2L);
+        when(hospitalRolePermissionMapper.selectList(any(LambdaQueryWrapper.class))).thenReturn(Collections.emptyList());
+        when(rolePermissionMapper.selectList(any(LambdaQueryWrapper.class))).thenReturn(Collections.emptyList());
+
+        rbacService.saveRolePermissions(3L, Arrays.asList("dashboard:view", "patient:view"), 1L);
+
+        // 写入医院独立覆盖表，不影响平台默认模板
+        verify(hospitalRolePermissionMapper).delete(any(LambdaQueryWrapper.class));
+        verify(hospitalRolePermissionMapper, times(2)).insert(any(SysHospitalRolePermission.class));
+        verify(rolePermissionMapper, never()).delete(any(LambdaQueryWrapper.class));
+        verify(rolePermissionMapper, never()).insert(any());
     }
 }

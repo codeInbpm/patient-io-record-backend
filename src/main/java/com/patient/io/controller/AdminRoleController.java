@@ -2,6 +2,7 @@ package com.patient.io.controller;
 
 import com.patient.io.common.Result;
 import com.patient.io.common.TenantContext;
+import com.patient.io.common.UserContext;
 import com.patient.io.dto.RbacDtos;
 import com.patient.io.service.RbacService;
 import lombok.RequiredArgsConstructor;
@@ -10,6 +11,7 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.util.List;
@@ -31,14 +33,26 @@ public class AdminRoleController {
         return Result.success(rbacService.listPermissions());
     }
 
+    private Long resolveEffectiveHospitalId(Long requestHospitalId) {
+        Long tenant = TenantContext.getHospitalId();
+        if ("SUPER_ADMIN".equals(UserContext.getRole())) {
+            if (tenant != null && tenant > 0) {
+                return tenant;
+            }
+            return requestHospitalId != null && requestHospitalId >= 0 ? requestHospitalId : 0L;
+        }
+        return tenant;
+    }
+
     @GetMapping("/roles")
-    public Result<List<Map<String, Object>>> roles() {
-        return Result.success(rbacService.listRoles(TenantContext.getHospitalId()));
+    public Result<List<Map<String, Object>>> roles(@RequestParam(value = "hospitalId", required = false) Long hospitalId) {
+        return Result.success(rbacService.listRoles(resolveEffectiveHospitalId(hospitalId)));
     }
 
     @GetMapping("/roles/{id}/permissions")
-    public Result<List<String>> rolePermissions(@PathVariable("id") Long id) {
-        return Result.success(rbacService.rolePermissions(id));
+    public Result<List<String>> rolePermissions(@PathVariable("id") Long id,
+                                                @RequestParam(value = "hospitalId", required = false) Long hospitalId) {
+        return Result.success(rbacService.rolePermissions(id, resolveEffectiveHospitalId(hospitalId)));
     }
 
     @PostMapping("/roles")
@@ -50,7 +64,19 @@ public class AdminRoleController {
     @SuppressWarnings("unchecked")
     public Result<Void> savePermissions(@PathVariable("id") Long id, @RequestBody Map<String, Object> body) {
         Object codes = body.get("permCodes");
-        rbacService.saveRolePermissions(id, codes instanceof List ? (List<String>) codes : null);
+        Long reqHospitalId = null;
+        Object rawHospitalId = body.get("hospitalId");
+        if (rawHospitalId instanceof Number) {
+            reqHospitalId = ((Number) rawHospitalId).longValue();
+        } else if (rawHospitalId != null && !String.valueOf(rawHospitalId).trim().isEmpty()) {
+            try {
+                reqHospitalId = Long.valueOf(String.valueOf(rawHospitalId).trim());
+            } catch (NumberFormatException ignored) {
+                reqHospitalId = null;
+            }
+        }
+        rbacService.saveRolePermissions(id, codes instanceof List ? (List<String>) codes : null,
+                resolveEffectiveHospitalId(reqHospitalId));
         return Result.success();
     }
 

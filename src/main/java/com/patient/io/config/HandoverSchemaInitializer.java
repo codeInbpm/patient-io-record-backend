@@ -29,6 +29,7 @@ public class HandoverSchemaInitializer implements ApplicationRunner {
             ensureShiftHandoverColumns();
             ensureSpecialHandoverSignatureColumn();
             ensureInfusionPatrolTable();
+            ensureScheduleRemindLogTable();
         } catch (Exception e) {
             log.warn("交班/巡视表结构自检跳过: {}", e.getMessage());
         }
@@ -101,6 +102,34 @@ public class HandoverSchemaInitializer implements ApplicationRunner {
                             ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='补液巡视打卡记录'"
             );
             log.info("已创建表 infusion_patrol");
+        }
+    }
+
+    private void ensureScheduleRemindLogTable() {
+        Integer c = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'nurse_schedule_remind_log'",
+                Integer.class);
+        if (c == null || c == 0) {
+            jdbcTemplate.execute(
+                    "CREATE TABLE IF NOT EXISTS `nurse_schedule_remind_log` (" +
+                            "`id` bigint NOT NULL AUTO_INCREMENT," +
+                            "`schedule_id` bigint DEFAULT NULL COMMENT '排班记录ID'," +
+                            "`hospital_id` bigint NOT NULL DEFAULT '1'," +
+                            "`ward_id` bigint DEFAULT NULL," +
+                            "`nurse_id` bigint NOT NULL," +
+                            "`schedule_date` date NOT NULL," +
+                            "`shift_code` varchar(32) NOT NULL," +
+                            "`shift_start_time` datetime NOT NULL," +
+                            "`remind_time` datetime NOT NULL," +
+                            "`sent_time` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP," +
+                            "`status` tinyint NOT NULL DEFAULT '1' COMMENT '1-发送成功, 0-发送失败'," +
+                            "`remark` varchar(255) DEFAULT NULL," +
+                            "PRIMARY KEY (`id`)," +
+                            "UNIQUE KEY `uk_nurse_date_shift` (`nurse_id`, `schedule_date`, `shift_code`)," +
+                            "KEY `idx_date` (`schedule_date`)" +
+                            ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='护士排班上班前微信提醒防重日志'"
+            );
+            log.info("已创建表 nurse_schedule_remind_log");
         }
     }
 }

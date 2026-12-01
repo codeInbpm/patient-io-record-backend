@@ -80,6 +80,18 @@ public class AdminPermissionInterceptor implements HandlerInterceptor {
         String userType = UserContext.getUserType();
         String role = UserContext.getRole();
 
+        // 小程序端 Token 的 userId 为 sys_user.id（与后台 RBAC 的 nurse.id 不是同一主键），
+        // 且后台 RBAC 权限码仅约束管理后台；小程序访问纯后台接口 /v1/admin/** 一律拦截，
+        // 其余临床业务接口放行交由业务层自身的身份/角色/病区校验处理。
+        if (UserContext.isMiniapp()) {
+            if (uri.startsWith("/v1/admin/")) {
+                auditService.fail("PERM_DENY", "API", uri, "小程序端账号访问后台接口：" + role);
+                send(response, 403, "责任护士与家属请使用小程序端，后台不开放");
+                return false;
+            }
+            return true;
+        }
+
         Set<String> perms;
         try {
             perms = rbacService.permissionsOf(userType, userId);

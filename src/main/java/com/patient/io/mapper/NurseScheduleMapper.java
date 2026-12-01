@@ -34,4 +34,13 @@ public interface NurseScheduleMapper extends BaseMapper<NurseSchedule> {
     List<Map<String, Object>> selectDutyNurses(@Param("wardId") Long wardId,
                                                @Param("scheduleDate") LocalDate scheduleDate,
                                                @Param("shiftCodes") List<String> shiftCodes);
+
+    @InterceptorIgnore(tenantLine = "true")
+    List<Map<String, Object>> selectNurseSchedulesInRange(@Param("nurseId") Long nurseId,
+                                                          @Param("startDate") LocalDate startDate,
+                                                          @Param("endDate") LocalDate endDate);
+
+    @InterceptorIgnore(tenantLine = "true")
+    List<Map<String, Object>> selectWorkSchedulesForRemind(@Param("startDate") LocalDate startDate,
+                                                           @Param("endDate") LocalDate endDate);
 }

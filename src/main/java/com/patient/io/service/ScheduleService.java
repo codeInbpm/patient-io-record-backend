@@ -15,6 +15,7 @@ import com.patient.io.entity.NurseScheduleSwapLog;
 import com.patient.io.entity.Patient;
 import com.patient.io.entity.ShiftDefinition;
 import com.patient.io.entity.SysAdminUser;
+import com.patient.io.entity.SysUser;
 import com.patient.io.entity.Ward;
 import com.patient.io.entity.WardDutyGroup;
 import com.patient.io.mapper.BedMapper;
@@ -25,14 +26,19 @@ import com.patient.io.mapper.NurseScheduleSwapLogMapper;
 import com.patient.io.mapper.PatientMapper;
 import com.patient.io.mapper.ShiftDefinitionMapper;
 import com.patient.io.mapper.SysAdminUserMapper;
+import com.patient.io.mapper.SysUserMapper;
 import com.patient.io.mapper.WardDutyGroupMapper;
 import com.patient.io.mapper.WardMapper;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.DayOfWeek;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.format.DateTimeFormatter;
 import java.time.temporal.ChronoUnit;
 import java.time.temporal.TemporalAdjusters;
 import java.util.*;
@@ -81,6 +87,15 @@ public class ScheduleService {
 
     @Autowired
     private SysAdminUserMapper adminUserMapper;
+
+    @Autowired(required = false)
+    private SysUserMapper sysUserMapper;
+
+    @Value("${schedule.remind.hours-before:3}")
+    private int remindHoursBefore = 3;
+
+    @Value("${schedule.remind.early-shift-prev-evening:21:00}")
+    private String earlyShiftPrevEvening = "21:00";
 
     public List<Map<String, Object>> listShiftDefinitions() {
         List<ShiftDefinition> rows = shiftDefinitionMapper.selectList(new LambdaQueryWrapper<ShiftDefinition>()
@@ -658,6 +673,401 @@ public class ScheduleService {
         return res;
     }
 
+    /**
+     * 小程序端：查询「我的本周排班」以及选中日期的上一班/下一班交接人
+     */
+    public Map<String, Object> getMyWeekSchedule(String weekStartStr, String selectedDateStr, Long wardIdOverride) {
+        Nurse nurse = resolveCurrentNurse();
+        Long wardId = wardIdOverride != null ? wardIdOverride : nurse.getWardId();
+        LocalDate today = LocalDate.now();
+        LocalDate selectedDate = isBlank(selectedDateStr) ? today : parseDate(selectedDateStr);
+        LocalDate base = isBlank(weekStartStr) ? selectedDate : parseDate(weekStartStr);
+        LocalDate monday = base.with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY));
+        LocalDate sunday = monday.plusDays(6);
+
+        // 查询本周我的排班（若 selectedDate 不在本周，也顺带包含）
+        LocalDate queryStart = selectedDate.isBefore(monday) ? selectedDate : monday;
+        LocalDate queryEnd = selectedDate.isAfter(sunday) ? selectedDate : sunday;
+        List<Map<String, Object>> myRows = nurseScheduleMapper.selectNurseSchedulesInRange(nurse.getId(), queryStart, queryEnd);
+        Map<String, Map<String, Object>> myByDate = new LinkedHashMap<>();
+        for (Map<String, Object> r : myRows) {
+            String d = String.valueOf(r.get("schedule_date"));
+            myByDate.put(d, toMyShiftCard(r));
+        }
+
+        // 若该护士排班落在其它病区，以选中日排班病区为优先
+        Map<String, Object> selectedShift = myByDate.get(selectedDate.toString());
+        Long effectiveWardId = wardId;
+        if (selectedShift != null && selectedShift.get("wardId") != null) {
+            effectiveWardId = toLong(selectedShift.get("wardId"));
+        }
+
+        List<Map<String, Object>> days = new ArrayList<>();
+        String[] weekLabels = {"周一", "周二", "周三", "周四", "周五", "周六", "周日"};
+        for (int i = 0; i < 7; i++) {
+            LocalDate d = monday.plusDays(i);
+            String ds = d.toString();
+            Map<String, Object> day = new LinkedHashMap<>();
+            day.put("date", ds);
+            day.put("weekLabel", weekLabels[i]);
+            day.put("shortDate", String.format("%02d-%02d", d.getMonthValue(), d.getDayOfMonth()));
+            day.put("dayNum", d.getDayOfMonth());
+            day.put("isToday", d.equals(today));
+            day.put("isWeekend", i >= 5);
+            day.put("myShift", myByDate.get(ds));
+            days.add(day);
+        }
+
+        // 计算选中日期的上一班、下一班、同班搭档
+        Map<String, Object> handover = null;
+        if (selectedShift != null && Boolean.TRUE.equals(selectedShift.get("isWorkShift")) && effectiveWardId != null) {
+            String shiftCode = String.valueOf(selectedShift.get("shiftCode"));
+            Long myGroupId = selectedShift.get("dutyGroupId") != null ? toLong(selectedShift.get("dutyGroupId")) : null;
+            handover = buildShiftNeighbors(effectiveWardId, selectedDate, shiftCode, myGroupId, nurse.getId());
+        }
+
+        // 查找从今天起未来 14 天内最近的一个工作班次（方便休息日也能看到下一次什么时候上班）
+        Map<String, Object> nextWorkShift = null;
+        List<Map<String, Object>> upcomingRows = nurseScheduleMapper.selectNurseSchedulesInRange(
+                nurse.getId(), today, today.plusDays(14));
+        LocalDateTime now = LocalDateTime.now();
+        for (Map<String, Object> r : upcomingRows) {
+            if (toInt(r.get("is_work_shift")) != 1) {
+                continue;
+            }
+            LocalDate d = parseDate(String.valueOf(r.get("schedule_date")));
+            String code = String.valueOf(r.get("shift_code"));
+            LocalTime startTime = resolveShiftStartTime(code, r.get("segments_json") == null ? null : String.valueOf(r.get("segments_json")));
+            if (startTime != null && LocalDateTime.of(d, startTime).isBefore(now)) {
+                continue;
+            }
+            nextWorkShift = toMyShiftCard(r);
+            break;
+        }
+
+        String wardName = nurse.getWardName();
+        if (isBlank(wardName) && effectiveWardId != null) {
+            Ward w = wardMapper.selectById(effectiveWardId);
+            if (w != null) {
+                wardName = w.getWardName();
+            }
+        }
+
+        Map<String, Object> nurseInfo = new LinkedHashMap<>();
+        nurseInfo.put("nurseId", nurse.getId());
+        nurseInfo.put("realName", nurse.getRealName());
+        nurseInfo.put("jobNumber", nurse.getJobNumber());
+        nurseInfo.put("role", nurse.getRole());
+        nurseInfo.put("wardId", effectiveWardId);
+        nurseInfo.put("wardName", wardName);
+        nurseInfo.put("hasWxNotice", !isBlank(nurse.getWxNoticeOpenid()));
+
+        Map<String, Object> res = new LinkedHashMap<>();
+        res.put("nurse", nurseInfo);
+        res.put("weekStart", monday.toString());
+        res.put("weekEnd", sunday.toString());
+        res.put("selectedDate", selectedDate.toString());
+        res.put("selectedShift", selectedShift);
+        res.put("handover", handover);
+        res.put("nextWorkShift", nextWorkShift);
+        res.put("days", days);
+        res.put("remindHoursBefore", remindHoursBefore);
+        res.put("earlyShiftPrevEvening", earlyShiftPrevEvening);
+        return res;
+    }
+
+    /**
+     * 小程序端：查询本病区整周排班矩阵（同步后台数据，附带 myNurseId 高亮本人）
+     */
+    public Map<String, Object> getMobileWardWeekSchedule(Long wardIdOverride, String weekStartStr) {
+        Nurse nurse = resolveCurrentNurse();
+        Long wardId = wardIdOverride != null ? wardIdOverride : nurse.getWardId();
+        if (wardId == null) {
+            throw new BusinessException("当前账号未绑定所属病区，请联系护士长配置");
+        }
+        Map<String, Object> matrix = getWeekSchedule(wardId, weekStartStr);
+        matrix.put("myNurseId", nurse.getId());
+        Ward w = wardMapper.selectById(wardId);
+        matrix.put("wardName", w != null ? w.getWardName() : nurse.getWardName());
+        return matrix;
+    }
+
+    /**
+     * 供前端展示与定时提醒任务共用：解析某班次的上一班、下一班与同班搭档
+     */
+    public Map<String, Object> buildShiftNeighbors(Long wardId, LocalDate date, String shiftCode,
+                                                   Long myDutyGroupId, Long myNurseId) {
+        String code = isBlank(shiftCode) ? "DAY" : shiftCode.trim().toUpperCase();
+
+        LocalDate prevDate;
+        List<String> prevShifts;
+        String prevRule;
+        LocalDate nextDate;
+        List<String> nextShifts;
+        String nextRule;
+        // 两头班(SPLIT)既交接给当日夜班，又在次日早交接给次日白班
+        LocalDate extraNextDate = null;
+        List<String> extraNextShifts = Collections.emptyList();
+
+        switch (code) {
+            case "DAY_7":
+                prevDate = date.minusDays(1);
+                prevShifts = Arrays.asList("NIGHT", "SPLIT");
+                prevRule = "由昨日夜班 / 两头班 07:30 交接";
+                nextDate = date;
+                nextShifts = Arrays.asList("NIGHT", "SPLIT");
+                nextRule = "19:30 交接给当日夜班";
+                break;
+            case "NIGHT":
+                prevDate = date;
+                prevShifts = Arrays.asList("DAY_7", "ELEVEN_7", "DAY", "SPLIT");
+                prevRule = "由当日日七班 / 十一七 / 两头班 19:30 交接";
+                nextDate = date.plusDays(1);
+                nextShifts = Arrays.asList("DAY_7", "DAY", "MORNING");
+                nextRule = "次日 07:30 交接给次日日七班 / 日班 / 早班";
+                break;
+            case "DAY":
+                prevDate = date.minusDays(1);
+                prevShifts = Arrays.asList("NIGHT", "SPLIT");
+                prevRule = "由昨日夜班 / 两头班 07:30 交接";
+                nextDate = date;
+                nextShifts = Arrays.asList("ELEVEN_7", "SPLIT", "NIGHT");
+                nextRule = "11:30 交接给十一七；17:00 交接给两头班 / 夜班";
+                break;
+            case "SPLIT":
+                prevDate = date;
+                prevShifts = Arrays.asList("DAY", "MORNING", "DAY_7", "ELEVEN_7");
+                prevRule = "由当日白班 / 中班 17:00 交接";
+                nextDate = date;
+                nextShifts = Collections.singletonList("NIGHT");
+                extraNextDate = date.plusDays(1);
+                extraNextShifts = Arrays.asList("DAY_7", "DAY");
+                nextRule = "22:30 交接给当日夜班；次日 07:30 交接给次日日七班 / 日班";
+                break;
+            case "MORNING":
+                prevDate = date.minusDays(1);
+                prevShifts = Arrays.asList("NIGHT", "SPLIT");
+                prevRule = "由昨日夜班 / 两头班 07:30 交接";
+                nextDate = date;
+                nextShifts = Arrays.asList("ELEVEN_7", "SPLIT");
+                nextRule = "15:30 交接给在岗中班 / 两头班";
+                break;
+            case "ELEVEN_7":
+                prevDate = date;
+                prevShifts = Arrays.asList("DAY", "MORNING", "DAY_7");
+                prevRule = "由当日日班 / 早班 11:30 交接";
+                nextDate = date;
+                nextShifts = Arrays.asList("NIGHT", "SPLIT");
+                nextRule = "19:30 交接给当日夜班";
+                break;
+            default:
+                prevDate = date.minusDays(1);
+                prevShifts = Collections.singletonList("NIGHT");
+                prevRule = "按排班交接";
+                nextDate = date;
+                nextShifts = Collections.singletonList("NIGHT");
+                nextRule = "按排班交接";
+                break;
+        }
+
+        List<Map<String, Object>> prevNurses = enrichAndSortNeighbors(
+                queryDutyNurses(wardId, prevDate, prevShifts), myDutyGroupId, myNurseId, false);
+
+        List<Map<String, Object>> rawNext = new ArrayList<>(queryDutyNurses(wardId, nextDate, nextShifts));
+        if (extraNextDate != null && !extraNextShifts.isEmpty()) {
+            rawNext.addAll(queryDutyNurses(wardId, extraNextDate, extraNextShifts));
+        }
+        List<Map<String, Object>> nextNurses = enrichAndSortNeighbors(rawNext, myDutyGroupId, myNurseId, false);
+
+        List<Map<String, Object>> peers = enrichAndSortNeighbors(
+                queryDutyNurses(wardId, date, Collections.singletonList(code)), myDutyGroupId, myNurseId, true);
+
+        Map<String, Object> res = new LinkedHashMap<>();
+        res.put("prevDate", prevDate.toString());
+        res.put("prevRule", prevRule);
+        res.put("prevNurses", prevNurses);
+        res.put("nextDate", nextDate.toString());
+        res.put("nextRule", nextRule);
+        res.put("nextNurses", nextNurses);
+        res.put("peers", peers);
+        return res;
+    }
+
+    /**
+     * 解析工作班次首段上班时间（如 07:30 / 11:30 / 17:00 / 19:30）
+     */
+    public LocalTime resolveShiftStartTime(String shiftCode, String segmentsJson) {
+        List<Object> segs = parseJsonList(segmentsJson);
+        if (!segs.isEmpty() && segs.get(0) instanceof Map) {
+            Object start = ((Map<?, ?>) segs.get(0)).get("start");
+            if (start != null && !String.valueOf(start).trim().isEmpty()) {
+                try {
+                    return LocalTime.parse(String.valueOf(start).trim());
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        if (shiftCode == null) {
+            return null;
+        }
+        switch (shiftCode.trim().toUpperCase()) {
+            case "DAY_7":
+            case "DAY":
+            case "MORNING":
+                return LocalTime.of(7, 30);
+            case "ELEVEN_7":
+                return LocalTime.of(11, 30);
+            case "SPLIT":
+                return LocalTime.of(17, 0);
+            case "NIGHT":
+                return LocalTime.of(19, 30);
+            default:
+                return null;
+        }
+    }
+
+    /**
+     * 计算微信提醒时间：
+     *  - 常规班次：上班前 remindHoursBefore 小时（默认 3 小时）
+     *  - 早班特殊处理：若提前后落在凌晨 00:00 ~ 05:59（如 07:30 上班减 3h 为 04:30），改为前一天晚上 21:00 提醒
+     */
+    public RemindSchedule computeRemindSchedule(LocalDate scheduleDate, LocalTime shiftStartTime) {
+        if (scheduleDate == null || shiftStartTime == null) {
+            return null;
+        }
+        LocalDateTime shiftStart = LocalDateTime.of(scheduleDate, shiftStartTime);
+        int hours = remindHoursBefore > 0 ? remindHoursBefore : 3;
+        LocalDateTime rawRemind = shiftStart.minusHours(hours);
+        if (rawRemind.toLocalTime().isBefore(LocalTime.of(6, 0))) {
+            LocalTime evening = parseEveningTime(earlyShiftPrevEvening);
+            LocalDateTime prevEvening = LocalDateTime.of(scheduleDate.minusDays(1), evening);
+            return new RemindSchedule(shiftStart, prevEvening, true);
+        }
+        return new RemindSchedule(shiftStart, rawRemind, false);
+    }
+
+    public static class RemindSchedule {
+        private final LocalDateTime shiftStart;
+        private final LocalDateTime remindAt;
+        private final boolean earlyShiftAdjusted;
+
+        public RemindSchedule(LocalDateTime shiftStart, LocalDateTime remindAt, boolean earlyShiftAdjusted) {
+            this.shiftStart = shiftStart;
+            this.remindAt = remindAt;
+            this.earlyShiftAdjusted = earlyShiftAdjusted;
+        }
+
+        public LocalDateTime getShiftStart() { return shiftStart; }
+        public LocalDateTime getRemindAt() { return remindAt; }
+        public boolean isEarlyShiftAdjusted() { return earlyShiftAdjusted; }
+    }
+
+    private LocalTime parseEveningTime(String str) {
+        try {
+            if (!isBlank(str)) {
+                return LocalTime.parse(str.trim());
+            }
+        } catch (Exception ignored) {
+        }
+        return LocalTime.of(21, 0);
+    }
+
+    private Map<String, Object> toMyShiftCard(Map<String, Object> r) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        String dateStr = String.valueOf(r.get("schedule_date"));
+        String code = String.valueOf(r.get("shift_code"));
+        boolean isWork = toInt(r.get("is_work_shift")) == 1;
+        m.put("id", r.get("id"));
+        m.put("wardId", r.get("ward_id"));
+        m.put("wardName", r.get("ward_name"));
+        m.put("scheduleDate", dateStr);
+        m.put("shiftCode", code);
+        m.put("shiftName", r.get("shift_name"));
+        m.put("shortName", r.get("short_name"));
+        m.put("color", r.get("color"));
+        m.put("isWorkShift", isWork);
+        m.put("crossDay", toInt(r.get("cross_day")) == 1);
+        m.put("timeDesc", r.get("time_desc"));
+        m.put("dutyGroupId", r.get("duty_group_id"));
+        m.put("dutyGroupName", r.get("duty_group_name"));
+        m.put("bedRange", r.get("bed_range"));
+        m.put("isLeader", toInt(r.get("is_leader")) == 1);
+        m.put("isBackup", toInt(r.get("is_backup")) == 1);
+        m.put("remark", r.get("remark"));
+        if (isWork) {
+            LocalTime startTime = resolveShiftStartTime(code, r.get("segments_json") == null ? null : String.valueOf(r.get("segments_json")));
+            if (startTime != null) {
+                RemindSchedule rs = computeRemindSchedule(parseDate(dateStr), startTime);
+                if (rs != null) {
+                    m.put("shiftStartTime", startTime.format(DateTimeFormatter.ofPattern("HH:mm")));
+                    m.put("remindAt", rs.getRemindAt().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")));
+                    m.put("earlyShiftAdjusted", rs.isEarlyShiftAdjusted());
+                }
+            }
+        }
+        return m;
+    }
+
+    private List<Map<String, Object>> enrichAndSortNeighbors(List<Map<String, Object>> list,
+                                                             Long myDutyGroupId, Long myNurseId,
+                                                             boolean excludeSelf) {
+        if (list == null || list.isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<Map<String, Object>> res = new ArrayList<>();
+        Set<String> seen = new HashSet<>();
+        for (Map<String, Object> item : list) {
+            Long nid = item.get("nurseId") != null ? toLong(item.get("nurseId")) : null;
+            if (excludeSelf && nid != null && nid.equals(myNurseId)) {
+                continue;
+            }
+            String dedupKey = nid + "_" + item.get("shiftCode");
+            if (!seen.add(dedupKey)) {
+                continue;
+            }
+            Map<String, Object> copy = new LinkedHashMap<>(item);
+            Long gid = item.get("dutyGroupId") != null ? toLong(item.get("dutyGroupId")) : null;
+            boolean sameGroup = myDutyGroupId != null && gid != null && myDutyGroupId.equals(gid);
+            copy.put("sameGroup", sameGroup);
+            res.add(copy);
+        }
+        res.sort((a, b) -> {
+            boolean sa = Boolean.TRUE.equals(a.get("sameGroup"));
+            boolean sb = Boolean.TRUE.equals(b.get("sameGroup"));
+            if (sa != sb) return sa ? -1 : 1;
+            boolean la = Boolean.TRUE.equals(a.get("isLeader"));
+            boolean lb = Boolean.TRUE.equals(b.get("isLeader"));
+            if (la != lb) return la ? -1 : 1;
+            return Long.compare(toLong(a.get("nurseId")), toLong(b.get("nurseId")));
+        });
+        return res;
+    }
+
+    private Nurse resolveCurrentNurse() {
+        Long uid = UserContext.getUserId();
+        if (uid == null) {
+            throw new BusinessException(401, "未登录或登录已失效");
+        }
+        Nurse nurse = null;
+        if (UserContext.isMiniapp()) {
+            if (sysUserMapper != null) {
+                SysUser su = sysUserMapper.selectById(uid);
+                if (su != null && su.getBindStatus() != null && su.getBindStatus() == 1 && su.getBindRefId() != null) {
+                    if ("PATIENT".equals(su.getRole())) {
+                        throw new BusinessException(403, "排班信息仅对医护人员开放");
+                    }
+                    nurse = nurseMapper.selectById(su.getBindRefId());
+                }
+            }
+        } else {
+            nurse = nurseMapper.selectById(uid);
+        }
+        if (nurse == null) {
+            throw new BusinessException("当前账号未绑定医护档案，请先绑定工号");
+        }
+        return nurse;
+    }
+
     private List<Map<String, Object>> queryDutyNurses(Long wardId, LocalDate date, List<String> shiftCodes) {
         if (wardId == null || shiftCodes.isEmpty()) {
             return Collections.emptyList();
@@ -669,12 +1079,18 @@ public class ScheduleService {
             m.put("nurseId", r.get("nurse_id"));
             m.put("realName", r.get("real_name"));
             m.put("jobNumber", r.get("job_number"));
+            m.put("phone", r.get("phone"));
             m.put("role", r.get("role"));
             m.put("shiftCode", r.get("shift_code"));
             m.put("shiftName", r.get("shift_name"));
+            m.put("shortName", r.get("short_name"));
+            m.put("timeDesc", r.get("time_desc"));
+            m.put("color", r.get("color"));
+            m.put("dutyGroupId", r.get("duty_group_id"));
             m.put("dutyGroupName", r.get("duty_group_name"));
             m.put("bedRange", r.get("bed_range"));
             m.put("isLeader", toInt(r.get("is_leader")) == 1);
+            m.put("isBackup", toInt(r.get("is_backup")) == 1);
             m.put("remark", r.get("remark"));
             res.add(m);
         }

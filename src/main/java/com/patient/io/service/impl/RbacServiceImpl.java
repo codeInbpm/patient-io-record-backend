@@ -12,6 +12,7 @@ import com.patient.io.dto.RbacDtos;
 import com.patient.io.entity.Nurse;
 import com.patient.io.entity.SysAdminUser;
 import com.patient.io.entity.SysAuditLog;
+import com.patient.io.entity.SysHospitalRolePermission;
 import com.patient.io.entity.SysPermission;
 import com.patient.io.entity.SysRole;
 import com.patient.io.entity.SysRolePermission;
@@ -20,6 +21,7 @@ import com.patient.io.mapper.NurseMapper;
 import com.patient.io.mapper.RbacQueryMapper;
 import com.patient.io.mapper.SysAdminUserMapper;
 import com.patient.io.mapper.SysAuditLogMapper;
+import com.patient.io.mapper.SysHospitalRolePermissionMapper;
 import com.patient.io.mapper.SysPermissionMapper;
 import com.patient.io.mapper.SysRoleMapper;
 import com.patient.io.mapper.SysRolePermissionMapper;
@@ -73,12 +75,22 @@ public class RbacServiceImpl implements RbacService {
 
     private static final long CACHE_TTL_MS = 5 * 60 * 1000L;
 
+    /** 医院级内置角色清空权限时的占位符，区分「未定制（回退平台默认）」与「已定制为空」 */
+    private static final String EMPTY_PERM_SENTINEL = "__EMPTY__";
+
+    /** 内置核心管理角色：权限锁定不可直接修改 */
+    private static final Set<String> LOCKED_PERM_ROLE_CODES = new HashSet<>(Arrays.asList(
+            "SUPER_ADMIN", "HOSPITAL_ADMIN"
+    ));
+
     @Autowired
     private SysRoleMapper roleMapper;
     @Autowired
     private SysPermissionMapper permissionMapper;
     @Autowired
     private SysRolePermissionMapper rolePermissionMapper;
+    @Autowired(required = false)
+    private SysHospitalRolePermissionMapper hospitalRolePermissionMapper;
     @Autowired
     private SysUserRoleMapper userRoleMapper;
     @Autowired
@@ -186,9 +198,47 @@ public class RbacServiceImpl implements RbacService {
             return e;
         }
 
-        List<SysRolePermission> rps = rolePermissionMapper.selectList(new LambdaQueryWrapper<SysRolePermission>()
-                .in(SysRolePermission::getRoleId, roles.stream().map(SysRole::getId).collect(Collectors.toList())));
-        e.perms = rps.stream().map(SysRolePermission::getPermCode).collect(Collectors.toCollection(LinkedHashSet::new));
+        Map<Long, SysRole> roleById = roles.stream().collect(Collectors.toMap(SysRole::getId, r -> r, (a, b) -> a));
+        Map<Long, Long> roleHospitalMap = new LinkedHashMap<>();
+        for (SysUserRole g : grants) {
+            if (roleById.containsKey(g.getRoleId())) {
+                Long hId = g.getHospitalId();
+                if (hId != null && hId > 0) {
+                    roleHospitalMap.put(g.getRoleId(), hId);
+                } else {
+                    roleHospitalMap.putIfAbsent(g.getRoleId(), 0L);
+                }
+            }
+        }
+        Set<String> resolvedPerms = new LinkedHashSet<>();
+        List<Long> defaultLookupRoleIds = new ArrayList<>();
+        for (SysRole r : roles) {
+            Long hId = roleHospitalMap.get(r.getId());
+            boolean isBuiltin = r.getBuiltin() != null && r.getBuiltin() == 1;
+            if (isBuiltin && hId != null && hId > 0 && hospitalRolePermissionMapper != null) {
+                List<SysHospitalRolePermission> overrides = hospitalRolePermissionMapper.selectList(
+                        new LambdaQueryWrapper<SysHospitalRolePermission>()
+                                .eq(SysHospitalRolePermission::getHospitalId, hId)
+                                .eq(SysHospitalRolePermission::getRoleId, r.getId()));
+                if (overrides != null && !overrides.isEmpty()) {
+                    for (SysHospitalRolePermission ov : overrides) {
+                        if (!EMPTY_PERM_SENTINEL.equals(ov.getPermCode())) {
+                            resolvedPerms.add(ov.getPermCode());
+                        }
+                    }
+                    continue;
+                }
+            }
+            defaultLookupRoleIds.add(r.getId());
+        }
+        if (!defaultLookupRoleIds.isEmpty()) {
+            List<SysRolePermission> rps = rolePermissionMapper.selectList(new LambdaQueryWrapper<SysRolePermission>()
+                    .in(SysRolePermission::getRoleId, defaultLookupRoleIds));
+            for (SysRolePermission rp : rps) {
+                resolvedPerms.add(rp.getPermCode());
+            }
+        }
+        e.perms = resolvedPerms;
 
         for (SysRole r : roles) {
             e.roleCodes.add(r.getRoleCode());
@@ -401,7 +451,15 @@ public class RbacServiceImpl implements RbacService {
 
     @Override
     public List<Map<String, Object>> listRoles(Long hospitalId) {
-        List<Map<String, Object>> rows = rbacQueryMapper.selectRolesWithCounts(hospitalId);
+        boolean superAdmin = "SUPER_ADMIN".equals(UserContext.getRole());
+        Long effectiveHospitalId = hospitalId;
+        if (!superAdmin && UserContext.getUserId() != null) {
+            effectiveHospitalId = TenantContext.getHospitalId();
+            if (effectiveHospitalId == null || effectiveHospitalId <= 0) {
+                return Collections.emptyList();
+            }
+        }
+        List<Map<String, Object>> rows = rbacQueryMapper.selectRolesWithCounts(effectiveHospitalId);
         return rows.stream().map(this::camelRole).collect(Collectors.toList());
     }
 
@@ -413,6 +471,7 @@ public class RbacServiceImpl implements RbacService {
         m.put("roleDesc", row.get("role_desc"));
         m.put("dataScope", row.get("data_scope"));
         m.put("hospitalId", row.get("hospital_id"));
+        m.put("hospitalName", row.get("hospital_name"));
         m.put("builtin", toInt(row.get("builtin")));
         m.put("status", toInt(row.get("status")));
         m.put("sortOrder", row.get("sort_order"));
@@ -423,6 +482,37 @@ public class RbacServiceImpl implements RbacService {
 
     @Override
     public List<String> rolePermissions(Long roleId) {
+        return rolePermissions(roleId, TenantContext.getHospitalId());
+    }
+
+    @Override
+    public List<String> rolePermissions(Long roleId, Long hospitalId) {
+        boolean superAdmin = "SUPER_ADMIN".equals(UserContext.getRole());
+        SysRole role = roleMapper.selectById(roleId);
+        if (UserContext.getUserId() != null && !superAdmin && role != null) {
+            if (PROTECTED_ROLE_CODE.equals(role.getRoleCode())) {
+                throw new BusinessException(403, "无权查看平台超级管理员角色");
+            }
+            Long tenant = TenantContext.getHospitalId();
+            if (role.getHospitalId() != null && role.getHospitalId() > 0
+                    && (tenant == null || !tenant.equals(role.getHospitalId()))) {
+                throw new BusinessException(403, "不能查看其它医院的角色");
+            }
+        }
+        Long effectiveHospitalId = superAdmin ? hospitalId : TenantContext.getHospitalId();
+        boolean isBuiltin = role != null && role.getBuiltin() != null && role.getBuiltin() == 1;
+        if (isBuiltin && effectiveHospitalId != null && effectiveHospitalId > 0 && hospitalRolePermissionMapper != null) {
+            List<SysHospitalRolePermission> overrides = hospitalRolePermissionMapper.selectList(
+                    new LambdaQueryWrapper<SysHospitalRolePermission>()
+                            .eq(SysHospitalRolePermission::getHospitalId, effectiveHospitalId)
+                            .eq(SysHospitalRolePermission::getRoleId, roleId));
+            if (overrides != null && !overrides.isEmpty()) {
+                return overrides.stream()
+                        .map(SysHospitalRolePermission::getPermCode)
+                        .filter(c -> !EMPTY_PERM_SENTINEL.equals(c))
+                        .collect(Collectors.toList());
+            }
+        }
         return rolePermissionMapper.selectList(new LambdaQueryWrapper<SysRolePermission>()
                         .eq(SysRolePermission::getRoleId, roleId))
                 .stream().map(SysRolePermission::getPermCode).collect(Collectors.toList());
@@ -431,6 +521,7 @@ public class RbacServiceImpl implements RbacService {
     @Override
     @Transactional(rollbackFor = Exception.class)
     public Map<String, Object> saveRole(Long hospitalId, RbacDtos.RoleSave dto) {
+        boolean superAdmin = "SUPER_ADMIN".equals(UserContext.getRole());
         SysRole role;
         if (dto.getId() != null) {
             role = roleMapper.selectById(dto.getId());
@@ -444,18 +535,35 @@ public class RbacServiceImpl implements RbacService {
             if (!code.matches("^[A-Z][A-Z0-9_]{2,31}$")) {
                 throw new BusinessException("角色编码需为 3-32 位大写字母、数字或下划线，且以字母开头");
             }
-            Long owner = hospitalId != null ? hospitalId : TenantContext.getHospitalId();
-            if (owner == null || owner <= 0) {
-                throw new BusinessException("请先选择医院后再新建角色");
+            Long owner;
+            if (superAdmin) {
+                if (dto.getHospitalId() != null && dto.getHospitalId() >= 0) {
+                    owner = dto.getHospitalId();
+                } else {
+                    Long ctxHosp = hospitalId != null ? hospitalId : TenantContext.getHospitalId();
+                    owner = (ctxHosp != null && ctxHosp > 0) ? ctxHosp : 0L;
+                }
+            } else {
+                owner = hospitalId != null ? hospitalId : TenantContext.getHospitalId();
+                if (owner == null || owner <= 0) {
+                    throw new BusinessException("当前账号未绑定医院，无法新建角色");
+                }
+            }
+            String targetScope = StrUtil.blankToDefault(dto.getDataScope(), ScopeContext.WARD);
+            if (!superAdmin && ScopeContext.ALL.equalsIgnoreCase(targetScope)) {
+                throw new BusinessException("仅平台超级管理员可设置全平台（ALL）数据范围");
             }
             // 角色编码全局唯一：builtin 角色 hospital_id=0 且全院共享，
             // 若只按本院查重，允许建一个同名的 HEAD_NURSE 会让「主角色」和路由文案没法判断。
             SysRole dup = roleMapper.selectOne(new LambdaQueryWrapper<SysRole>()
                     .eq(SysRole::getRoleCode, code).last("limit 1"));
             if (dup != null) {
-                String where = dup.getHospitalId() == null || dup.getHospitalId() == 0L
-                        ? "平台内置角色" : "医院 " + dup.getHospitalId() + " 的角色";
-                throw new BusinessException("角色编码 " + code + " 已被" + where + "占用，请换一个编码");
+                if (superAdmin) {
+                    String where = dup.getHospitalId() == null || dup.getHospitalId() == 0L
+                            ? "平台角色" : "医院 " + dup.getHospitalId() + " 的角色";
+                    throw new BusinessException("角色编码 " + code + " 已被" + where + "占用，请换一个编码");
+                }
+                throw new BusinessException("角色编码 " + code + " 已被占用，请换一个编码");
             }
             role = new SysRole();
             role.setRoleCode(code);
@@ -465,13 +573,16 @@ public class RbacServiceImpl implements RbacService {
             role.setSortOrder(dto.getSortOrder() == null ? 900 : dto.getSortOrder());
             role.setRoleName(StrUtil.blankToDefault(dto.getRoleName(), code));
             role.setRoleDesc(dto.getRoleDesc());
-            role.setDataScope(StrUtil.blankToDefault(dto.getDataScope(), ScopeContext.WARD));
+            role.setDataScope(targetScope);
             roleMapper.insert(role);
         }
         if (dto.getId() != null) {
             if (StrUtil.isNotBlank(dto.getRoleCode())
                     && !dto.getRoleCode().trim().equalsIgnoreCase(role.getRoleCode())) {
                 throw new BusinessException("角色编码创建后不可修改，如需新编码请新建角色");
+            }
+            if (!superAdmin && ScopeContext.ALL.equalsIgnoreCase(dto.getDataScope())) {
+                throw new BusinessException("仅平台超级管理员可设置全平台（ALL）数据范围");
             }
             role.setRoleName(StrUtil.blankToDefault(dto.getRoleName(), role.getRoleName()));
             role.setRoleDesc(dto.getRoleDesc());
@@ -487,24 +598,55 @@ public class RbacServiceImpl implements RbacService {
             saveRolePermissions(role.getId(), dto.getPermCodes());
         }
         auditService.success("ROLE_SAVE", "ROLE", String.valueOf(role.getId()),
-                "角色 " + role.getRoleName() + "（" + role.getRoleCode() + "）范围=" + role.getDataScope());
+                "角色 " + role.getRoleName() + "（" + role.getRoleCode() + "）归属=" + role.getHospitalId()
+                        + " 范围=" + role.getDataScope());
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("id", role.getId());
         m.put("roleCode", role.getRoleCode());
+        m.put("hospitalId", role.getHospitalId());
         return m;
     }
 
     @Override
     @Transactional(rollbackFor = Exception.class)
     public void saveRolePermissions(Long roleId, List<String> permCodes) {
+        saveRolePermissions(roleId, permCodes, TenantContext.getHospitalId());
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public void saveRolePermissions(Long roleId, List<String> permCodes, Long hospitalId) {
         SysRole role = roleMapper.selectById(roleId);
         if (role == null) {
             throw new BusinessException("角色不存在");
         }
-        assertEditable(role);
+        boolean superAdmin = "SUPER_ADMIN".equals(UserContext.getRole());
+        boolean isBuiltin = role.getBuiltin() != null && role.getBuiltin() == 1;
+        Long overrideHospitalId = null;
+        if (isBuiltin) {
+            if (LOCKED_PERM_ROLE_CODES.contains(role.getRoleCode())) {
+                throw new BusinessException("超级管理员和医院管理员角色的权限不可修改，如需调整请复制为新角色");
+            }
+            if (superAdmin) {
+                if (hospitalId != null && hospitalId > 0) {
+                    overrideHospitalId = hospitalId;
+                }
+            } else {
+                Long tenant = TenantContext.getHospitalId();
+                if (tenant == null || tenant <= 0) {
+                    throw new BusinessException(403, "当前账号未绑定医院，无权修改内置角色权限");
+                }
+                overrideHospitalId = tenant;
+            }
+        } else {
+            assertEditable(role);
+        }
 
         List<String> codes = permCodes == null ? Collections.emptyList() : permCodes.stream()
-                .filter(StrUtil::isNotBlank).distinct().collect(Collectors.toList());
+                .filter(StrUtil::isNotBlank)
+                .filter(c -> !EMPTY_PERM_SENTINEL.equals(c))
+                .distinct()
+                .collect(Collectors.toList());
         if (!codes.isEmpty()) {
             Long valid = permissionMapper.selectCount(new LambdaQueryWrapper<SysPermission>()
                     .in(SysPermission::getPermCode, codes));
@@ -514,18 +656,45 @@ public class RbacServiceImpl implements RbacService {
         }
         assertNotElevate(codes);
 
-        List<String> before = rolePermissions(roleId);
-        rolePermissionMapper.delete(new LambdaQueryWrapper<SysRolePermission>()
-                .eq(SysRolePermission::getRoleId, roleId));
-        for (String code : codes) {
-            SysRolePermission rp = new SysRolePermission();
-            rp.setRoleId(roleId);
-            rp.setPermCode(code);
-            rolePermissionMapper.insert(rp);
+        List<String> before = rolePermissions(roleId, overrideHospitalId);
+        if (isBuiltin && overrideHospitalId != null && overrideHospitalId > 0) {
+            if (hospitalRolePermissionMapper == null) {
+                throw new BusinessException("医院级角色权限覆盖服务未就绪");
+            }
+            hospitalRolePermissionMapper.delete(new LambdaQueryWrapper<SysHospitalRolePermission>()
+                    .eq(SysHospitalRolePermission::getHospitalId, overrideHospitalId)
+                    .eq(SysHospitalRolePermission::getRoleId, roleId));
+            if (codes.isEmpty()) {
+                SysHospitalRolePermission emptyMark = new SysHospitalRolePermission();
+                emptyMark.setHospitalId(overrideHospitalId);
+                emptyMark.setRoleId(roleId);
+                emptyMark.setPermCode(EMPTY_PERM_SENTINEL);
+                hospitalRolePermissionMapper.insert(emptyMark);
+            } else {
+                for (String code : codes) {
+                    SysHospitalRolePermission hrp = new SysHospitalRolePermission();
+                    hrp.setHospitalId(overrideHospitalId);
+                    hrp.setRoleId(roleId);
+                    hrp.setPermCode(code);
+                    hospitalRolePermissionMapper.insert(hrp);
+                }
+            }
+        } else {
+            rolePermissionMapper.delete(new LambdaQueryWrapper<SysRolePermission>()
+                    .eq(SysRolePermission::getRoleId, roleId));
+            for (String code : codes) {
+                SysRolePermission rp = new SysRolePermission();
+                rp.setRoleId(roleId);
+                rp.setPermCode(code);
+                rolePermissionMapper.insert(rp);
+            }
         }
         evictAll();
+        String scopeDesc = (isBuiltin && overrideHospitalId != null && overrideHospitalId > 0)
+                ? "（医院 " + overrideHospitalId + " 独立配置）"
+                : (isBuiltin ? "（平台默认模板）" : "");
         auditService.success("ROLE_PERM_UPDATE", "ROLE", String.valueOf(roleId),
-                "角色 " + role.getRoleName() + " 权限 " + before.size() + " → " + codes.size() + " 项");
+                "角色 " + role.getRoleName() + scopeDesc + " 权限 " + before.size() + " → " + codes.size() + " 项");
     }
 
     @Override
@@ -556,9 +725,15 @@ public class RbacServiceImpl implements RbacService {
         if (builtin && PROTECTED_ROLE_CODE.equals(role.getRoleCode())) {
             throw new BusinessException("内置超级管理员角色不可删除");
         }
-        Long tenant = TenantContext.getHospitalId();
-        if (!builtin && tenant != null && role.getHospitalId() != null && !tenant.equals(role.getHospitalId())) {
-            throw new BusinessException(403, "不能删除其它医院的角色");
+        boolean superAdmin = "SUPER_ADMIN".equals(UserContext.getRole());
+        if (!superAdmin && UserContext.getUserId() != null) {
+            if (builtin || role.getHospitalId() == null || role.getHospitalId() == 0L) {
+                throw new BusinessException(403, "平台角色仅平台超级管理员可删除");
+            }
+            Long tenant = TenantContext.getHospitalId();
+            if (tenant == null || !tenant.equals(role.getHospitalId())) {
+                throw new BusinessException(403, "不能删除其它医院的角色");
+            }
         }
 
         Long bound = userRoleMapper.selectCount(new LambdaQueryWrapper<SysUserRole>()
@@ -569,6 +744,10 @@ public class RbacServiceImpl implements RbacService {
         }
         rolePermissionMapper.delete(new LambdaQueryWrapper<SysRolePermission>()
                 .eq(SysRolePermission::getRoleId, roleId));
+        if (hospitalRolePermissionMapper != null) {
+            hospitalRolePermissionMapper.delete(new LambdaQueryWrapper<SysHospitalRolePermission>()
+                    .eq(SysHospitalRolePermission::getRoleId, roleId));
+        }
         userRoleMapper.delete(new LambdaQueryWrapper<SysUserRole>()
                 .eq(SysUserRole::getRoleId, roleId));
         roleMapper.deleteById(roleId);
@@ -585,15 +764,29 @@ public class RbacServiceImpl implements RbacService {
         if (role.getBuiltin() != null && role.getBuiltin() == 1) {
             throw new BusinessException("内置角色不可修改，可复制为新角色后调整");
         }
-        Long tenant = TenantContext.getHospitalId();
-        if (tenant != null && role.getHospitalId() != null && !tenant.equals(role.getHospitalId())) {
-            throw new BusinessException(403, "不能修改其它医院的角色");
+        boolean superAdmin = "SUPER_ADMIN".equals(UserContext.getRole());
+        if (superAdmin) {
+            return;
+        }
+        if (UserContext.getUserId() != null) {
+            if (role.getHospitalId() == null || role.getHospitalId() == 0L) {
+                throw new BusinessException(403, "平台通用角色仅平台超级管理员可修改");
+            }
+            Long tenant = TenantContext.getHospitalId();
+            if (tenant == null || !tenant.equals(role.getHospitalId())) {
+                throw new BusinessException(403, "不能修改其它医院的角色");
+            }
+        } else {
+            Long tenant = TenantContext.getHospitalId();
+            if (tenant != null && role.getHospitalId() != null && !tenant.equals(role.getHospitalId())) {
+                throw new BusinessException(403, "不能修改其它医院的角色");
+            }
         }
     }
 
-    /** 平台级权限（只能由超管分配），其余权限允许医院管理员在本院内配置 */
-    private static final Set<String> PLATFORM_ONLY_PERMS = new HashSet<>(Arrays.asList(
-            "hospital:manage", "hospital:view"
+    /** 平台级权限（只能由超管分配）；hospital:view 是医院管理员/护理部固有权限，允许院内配置 */
+    private static final Set<String> PLATFORM_ONLY_PERMS = new HashSet<>(Collections.singletonList(
+            "hospital:manage"
     ));
 
     private void assertNotElevate(List<String> codes) {
@@ -744,7 +937,7 @@ public class RbacServiceImpl implements RbacService {
                 throw new BusinessException("仅平台超级管理员可授予该角色");
             }
             if (TYPE_NURSE.equals(userType)) {
-                Set<String> perms = new HashSet<>(rolePermissions(r.getId()));
+                Set<String> perms = new HashSet<>(rolePermissions(r.getId(), targetHospital));
                 if (perms.contains("role:manage") || perms.contains("account:manage")
                         || perms.contains("hospital:manage")) {
                     throw new BusinessException("护士账号不能授予系统管理类角色");
@@ -753,7 +946,7 @@ public class RbacServiceImpl implements RbacService {
         }
         if (!superAdmin && !roles.isEmpty()) {
             List<String> all = new ArrayList<>();
-            roles.forEach(r -> all.addAll(rolePermissions(r.getId())));
+            roles.forEach(r -> all.addAll(rolePermissions(r.getId(), targetHospital)));
             assertNotElevate(all);
         }
 

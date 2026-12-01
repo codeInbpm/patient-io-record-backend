@@ -65,12 +65,18 @@
         SELECT s.nurse_id,
                n.real_name,
                n.job_number,
+               n.phone,
                n.role,
                s.shift_code,
                d.shift_name,
+               d.short_name,
+               d.time_desc,
+               d.color,
+               s.duty_group_id,
                s.duty_group_name,
                s.bed_range,
                s.is_leader,
+               s.is_backup,
                s.remark
         FROM nurse_schedule s
         JOIN nurse n ON n.id = s.nurse_id
@@ -82,6 +88,61 @@
               #{code}
           </foreach>
         ORDER BY s.is_leader DESC, s.duty_group_id ASC, n.id ASC
+    </select>
+
+    <select id="selectNurseSchedulesInRange" resultType="java.util.LinkedHashMap">
+        SELECT s.id,
+               s.hospital_id,
+               s.ward_id,
+               w.ward_name,
+               s.nurse_id,
+               s.schedule_date,
+               s.shift_code,
+               s.duty_group_id,
+               s.duty_group_name,
+               s.bed_range,
+               s.is_leader,
+               s.is_backup,
+               s.remark,
+               d.shift_name,
+               d.short_name,
+               d.color,
+               d.is_work_shift,
+               d.cross_day,
+               d.time_desc,
+               d.segments_json
+        FROM nurse_schedule s
+        LEFT JOIN ward w ON w.id = s.ward_id
+        LEFT JOIN shift_definition d ON d.shift_code = s.shift_code AND d.hospital_id = 0
+        WHERE s.nurse_id = #{nurseId}
+          AND s.schedule_date BETWEEN #{startDate} AND #{endDate}
+        ORDER BY s.schedule_date ASC
+    </select>
+
+    <select id="selectWorkSchedulesForRemind" resultType="java.util.LinkedHashMap">
+        SELECT s.id,
+               s.hospital_id,
+               s.ward_id,
+               w.ward_name,
+               s.nurse_id,
+               n.real_name,
+               n.wx_notice_openid,
+               s.schedule_date,
+               s.shift_code,
+               s.duty_group_id,
+               s.duty_group_name,
+               s.bed_range,
+               s.is_leader,
+               s.is_backup,
+               d.shift_name,
+               d.time_desc,
+               d.segments_json
+        FROM nurse_schedule s
+        JOIN nurse n ON n.id = s.nurse_id AND n.status = 1
+        LEFT JOIN ward w ON w.id = s.ward_id
+        JOIN shift_definition d ON d.shift_code = s.shift_code AND d.hospital_id = 0 AND d.is_work_shift = 1
+        WHERE s.schedule_date BETWEEN #{startDate} AND #{endDate}
+        ORDER BY s.schedule_date ASC, s.ward_id ASC, s.nurse_id ASC
     </select>
 
 </mapper>

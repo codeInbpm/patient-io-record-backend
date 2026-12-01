@@ -48,6 +48,16 @@ CREATE TABLE IF NOT EXISTS `sys_role_permission` (
   KEY `idx_perm` (`perm_code`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='角色权限关联';
 
+CREATE TABLE IF NOT EXISTS `sys_hospital_role_permission` (
+  `id` bigint NOT NULL AUTO_INCREMENT,
+  `hospital_id` bigint NOT NULL COMMENT '所属医院ID（>0）',
+  `role_id` bigint NOT NULL COMMENT '平台内置角色ID',
+  `perm_code` varchar(64) NOT NULL COMMENT '权限码，清空权限时用 __EMPTY__ 占位',
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uk_hosp_role_perm` (`hospital_id`,`role_id`,`perm_code`),
+  KEY `idx_hosp_role` (`hospital_id`,`role_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='医院级内置角色权限覆盖表';
+
 CREATE TABLE IF NOT EXISTS `sys_user_role` (
   `id` bigint NOT NULL AUTO_INCREMENT,
   `user_type` varchar(16) NOT NULL COMMENT 'ADMIN / NURSE',

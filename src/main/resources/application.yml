@@ -50,6 +50,16 @@ alert:
   # 已关闭告警快照保留天数，供事后追溯
   history-days: 30
 
+# 排班上班前微信提醒策略
+schedule:
+  remind:
+    # 是否启用排班上班前微信提醒
+    enabled: true
+    # 常规班次提前提醒小时数（默认上班前 3 小时）
+    hours-before: 3
+    # 早班特殊处理：提前 3 小时若落在凌晨 00:00~05:59，改为前一天晚上该时间点提醒
+    early-shift-prev-evening: "21:00"
+
 # RBAC 角色权限
 # enforce=false：影子模式，只记录 [RBAC-SHADOW] 日志，仍按旧闸门放行（上线前比对用）
 # enforce=true ：按角色授权强制鉴权，缺权限直接 403 并写审计

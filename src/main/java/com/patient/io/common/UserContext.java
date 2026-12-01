@@ -30,6 +30,14 @@ public class UserContext {
         return u.getUserType();
     }
 
+    /** 是否为小程序端登录态（带 openid 且无后台 utype，userId 为 sys_user.id） */
+    public static boolean isMiniapp() {
+        CurrentUserInfo u = get();
+        return u != null
+                && u.getOpenid() != null && !u.getOpenid().isEmpty()
+                && (u.getUserType() == null || u.getUserType().isEmpty());
+    }
+
     public static void clear() {
         CURRENT_USER.remove();
     }

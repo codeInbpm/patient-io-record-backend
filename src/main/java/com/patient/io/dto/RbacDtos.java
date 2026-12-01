@@ -12,6 +12,8 @@ public class RbacDtos {
     @Data
     public static class RoleSave {
         private Long id;
+        /** 归属医院 ID：0=平台通用，>0=具体医院；非超管提交时后端强制覆盖为当前租户 */
+        private Long hospitalId;
         private String roleCode;
         private String roleName;
         private String roleDesc;
