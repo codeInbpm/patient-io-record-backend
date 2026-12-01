@@ -12,6 +12,10 @@ public class DailyBalanceVO {
     private String patientName;
     private String bedNo;
     private LocalDate date;
+    /** 实际统计区间文案，如 11-30 07:00 ~ 12-01 07:00 */
+    private String periodLabel;
+    /** 当前病区日结时间点(0/7/8) */
+    private Integer cutoffHour;
 
     // 核心汇总
     private BigDecimal totalIntake;

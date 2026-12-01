@@ -3,10 +3,14 @@ package com.patient.io.controller;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.patient.io.common.Result;
 import com.patient.io.common.TenantContext;
+import com.patient.io.entity.Bed;
 import com.patient.io.entity.Department;
 import com.patient.io.entity.Hospital;
+import com.patient.io.entity.Ward;
+import com.patient.io.mapper.BedMapper;
 import com.patient.io.mapper.DepartmentMapper;
 import com.patient.io.mapper.HospitalMapper;
+import com.patient.io.mapper.WardMapper;
 import com.patient.io.service.DictService;
 import com.patient.io.vo.DictItemVO;
 import com.patient.io.vo.HospitalTreeVO;
@@ -18,6 +22,7 @@ import org.springframework.web.bind.annotation.RestController;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
@@ -31,6 +36,12 @@ public class DictController {
 
     @Autowired
     private DepartmentMapper departmentMapper;
+
+    @Autowired
+    private WardMapper wardMapper;
+
+    @Autowired
+    private BedMapper bedMapper;
 
     @Autowired
     private DictService dictService;
@@ -72,41 +83,47 @@ public class DictController {
     }
 
     /**
-     * 获取医院及科室级联列表（供护士长/护士绑定、筛选时使用）
+     * 获取医院及科室级联列表（供护士长/护士、患者绑定时使用，仅返回基础架构名称，无任何患者隐私）
      */
     @GetMapping("/hospitals")
     public Result<List<HospitalTreeVO>> listHospitals() {
-        LambdaQueryWrapper<Hospital> hWrapper = new LambdaQueryWrapper<>();
-        hWrapper.eq(Hospital::getStatus, 1).orderByAsc(Hospital::getSortOrder);
-        List<Hospital> hospitals = hospitalMapper.selectList(hWrapper);
+        boolean prev = TenantContext.isIgnoreTenant();
+        TenantContext.setIgnoreTenant(true);
+        try {
+            LambdaQueryWrapper<Hospital> hWrapper = new LambdaQueryWrapper<>();
+            hWrapper.eq(Hospital::getStatus, 1).orderByAsc(Hospital::getSortOrder);
+            List<Hospital> hospitals = hospitalMapper.selectList(hWrapper);
 
-        LambdaQueryWrapper<Department> dWrapper = new LambdaQueryWrapper<>();
-        dWrapper.eq(Department::getStatus, 1).orderByAsc(Department::getSortOrder);
-        List<Department> departments = departmentMapper.selectList(dWrapper);
+            LambdaQueryWrapper<Department> dWrapper = new LambdaQueryWrapper<>();
+            dWrapper.eq(Department::getStatus, 1).orderByAsc(Department::getSortOrder);
+            List<Department> departments = departmentMapper.selectList(dWrapper);
 
-        Map<Long, List<Department>> deptMap = departments.stream()
-                .collect(Collectors.groupingBy(Department::getHospitalId));
+            Map<Long, List<Department>> deptMap = departments.stream()
+                    .collect(Collectors.groupingBy(Department::getHospitalId));
 
-        List<HospitalTreeVO> result = new ArrayList<>();
-        for (Hospital h : hospitals) {
-            List<Department> dList = deptMap.getOrDefault(h.getId(), new ArrayList<>());
-            List<HospitalTreeVO.DepartmentVO> dVos = dList.stream().map(d ->
-                    HospitalTreeVO.DepartmentVO.builder()
-                            .id(d.getId())
-                            .hospitalId(d.getHospitalId())
-                            .deptName(d.getDeptName())
-                            .deptCode(d.getDeptCode())
-                            .build()
-            ).collect(Collectors.toList());
+            List<HospitalTreeVO> result = new ArrayList<>();
+            for (Hospital h : hospitals) {
+                List<Department> dList = deptMap.getOrDefault(h.getId(), new ArrayList<>());
+                List<HospitalTreeVO.DepartmentVO> dVos = dList.stream().map(d ->
+                        HospitalTreeVO.DepartmentVO.builder()
+                                .id(d.getId())
+                                .hospitalId(d.getHospitalId())
+                                .deptName(d.getDeptName())
+                                .deptCode(d.getDeptCode())
+                                .build()
+                ).collect(Collectors.toList());
 
-            result.add(HospitalTreeVO.builder()
-                    .id(h.getId())
-                    .hospitalName(h.getHospitalName())
-                    .hospitalCode(h.getHospitalCode())
-                    .departments(dVos)
-                    .build());
+                result.add(HospitalTreeVO.builder()
+                        .id(h.getId())
+                        .hospitalName(h.getHospitalName())
+                        .hospitalCode(h.getHospitalCode())
+                        .departments(dVos)
+                        .build());
+            }
+            return Result.success(result);
+        } finally {
+            TenantContext.setIgnoreTenant(prev);
         }
-        return Result.success(result);
     }
 
     /**
@@ -114,12 +131,76 @@ public class DictController {
      */
     @GetMapping("/departments")
     public Result<List<Department>> listDepartments(@RequestParam(value = "hospitalId", required = false) Long hospitalId) {
-        LambdaQueryWrapper<Department> wrapper = new LambdaQueryWrapper<>();
-        wrapper.eq(Department::getStatus, 1);
-        if (hospitalId != null) {
-            wrapper.eq(Department::getHospitalId, hospitalId);
+        boolean prev = TenantContext.isIgnoreTenant();
+        TenantContext.setIgnoreTenant(true);
+        try {
+            LambdaQueryWrapper<Department> wrapper = new LambdaQueryWrapper<>();
+            wrapper.eq(Department::getStatus, 1);
+            if (hospitalId != null) {
+                wrapper.eq(Department::getHospitalId, hospitalId);
+            }
+            wrapper.orderByAsc(Department::getSortOrder);
+            return Result.success(departmentMapper.selectList(wrapper));
+        } finally {
+            TenantContext.setIgnoreTenant(prev);
         }
-        wrapper.orderByAsc(Department::getSortOrder);
-        return Result.success(departmentMapper.selectList(wrapper));
+    }
+
+    /**
+     * T2-01 脱敏公开接口：按医院ID获取启用病区列表（仅返回 id/wardName/building/department，不含任何患者隐私）
+     */
+    @GetMapping("/public-wards")
+    public Result<List<Map<String, Object>>> listPublicWards(@RequestParam("hospitalId") Long hospitalId) {
+        boolean prev = TenantContext.isIgnoreTenant();
+        TenantContext.setIgnoreTenant(true);
+        try {
+            List<Ward> wards = wardMapper.selectList(new LambdaQueryWrapper<Ward>()
+                    .select(Ward::getId, Ward::getHospitalId, Ward::getWardName, Ward::getBuilding, Ward::getDepartment)
+                    .eq(Ward::getHospitalId, hospitalId)
+                    .eq(Ward::getStatus, 1)
+                    .orderByAsc(Ward::getSortOrder)
+                    .orderByAsc(Ward::getId));
+            List<Map<String, Object>> result = new ArrayList<>();
+            for (Ward w : wards) {
+                Map<String, Object> row = new LinkedHashMap<>();
+                row.put("id", w.getId());
+                row.put("hospitalId", w.getHospitalId());
+                row.put("wardName", w.getWardName());
+                row.put("building", w.getBuilding());
+                row.put("department", w.getDepartment());
+                result.add(row);
+            }
+            return Result.success(result);
+        } finally {
+            TenantContext.setIgnoreTenant(prev);
+        }
+    }
+
+    /**
+     * T2-01 脱敏公开接口：按病区ID获取床位号列表（严禁返回在院患者姓名、住院号、出入量等任何隐私字段）
+     */
+    @GetMapping("/public-beds")
+    public Result<List<Map<String, Object>>> listPublicBeds(@RequestParam("wardId") Long wardId) {
+        boolean prev = TenantContext.isIgnoreTenant();
+        TenantContext.setIgnoreTenant(true);
+        try {
+            List<Bed> beds = bedMapper.selectList(new LambdaQueryWrapper<Bed>()
+                    .select(Bed::getId, Bed::getWardId, Bed::getRoomNo, Bed::getBedNo)
+                    .eq(Bed::getWardId, wardId)
+                    .orderByAsc(Bed::getSortOrder)
+                    .orderByAsc(Bed::getId));
+            List<Map<String, Object>> result = new ArrayList<>();
+            for (Bed b : beds) {
+                Map<String, Object> row = new LinkedHashMap<>();
+                row.put("id", b.getId());
+                row.put("wardId", b.getWardId());
+                row.put("roomNo", b.getRoomNo());
+                row.put("bedNo", b.getBedNo());
+                result.add(row);
+            }
+            return Result.success(result);
+        } finally {
+            TenantContext.setIgnoreTenant(prev);
+        }
     }
 }

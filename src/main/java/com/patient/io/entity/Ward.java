@@ -26,6 +26,7 @@ public class Ward implements Serializable {
     private Integer sortOrder;
     private Long createBy;
     private Integer status;
+    private Integer ioCutoffHour; // 24小时出入量日结时间点（默认 7，即 07:00~次日07:00）
 
     @TableLogic
     private Integer isDeleted;

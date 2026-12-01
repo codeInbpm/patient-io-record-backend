@@ -201,7 +201,7 @@ WHERE r.`hospital_id` = 0 AND (
     'record:view','record:create','record:correct','infusion:view','infusion:create','infusion:end',
     'handover:view','handover:submit','handover:confirm','rounds:view','rounds:submit',
     'feedback:view','feedback:handle','feedback:fix','alert:view','alert:ack',
-    'assignment:view','assignment:manage','bed:view','bed:manage','dept:view','nurse:view','drug:view',
+    'assignment:view','assignment:manage','bed:view','bed:manage','dept:view','nurse:view','nurse:manage','drug:view',
     'dict:view','export:patient','export:record','export:stat'))
   OR (r.`role_code`='CHARGE_NURSE' AND p.perm_code IN (
     'dashboard:view','patient:view','patient:create','patient:update','record:view','record:create',

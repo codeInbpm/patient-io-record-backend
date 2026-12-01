@@ -6,9 +6,9 @@ import com.baomidou.mybatisplus.extension.plugins.handler.TenantLineHandler;
 import com.baomidou.mybatisplus.extension.plugins.inner.PaginationInnerInterceptor;
 import com.baomidou.mybatisplus.extension.plugins.inner.TenantLineInnerInterceptor;
 import com.patient.io.common.TenantContext;
+import com.patient.io.common.UserContext;
 import net.sf.jsqlparser.expression.Expression;
 import net.sf.jsqlparser.expression.LongValue;
-import net.sf.jsqlparser.expression.NullValue;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
@@ -52,7 +52,8 @@ public class MybatisPlusConfig {
             public Expression getTenantId() {
                 Long hospitalId = TenantContext.getHospitalId();
                 if (hospitalId == null || hospitalId <= 0) {
-                    return new NullValue();
+                    // 未绑定或无租户上下文的受控用户强制落入不存在的租户ID，杜绝越权拉取全平台数据
+                    return new LongValue(-1L);
                 }
                 return new LongValue(hospitalId);
             }
@@ -68,11 +69,16 @@ public class MybatisPlusConfig {
                 if (TenantContext.isIgnoreTenant()) {
                     return true;
                 }
-                // 超级管理员在未选定具体医院时（hospitalId == null），不拼过滤条件
-                if (TenantContext.getHospitalId() == null) {
+                if (IGNORE_TABLES.stream().anyMatch(t -> t.equalsIgnoreCase(tableName))) {
                     return true;
                 }
-                return IGNORE_TABLES.stream().anyMatch(t -> t.equalsIgnoreCase(tableName));
+                // T2-01 安全收紧：仅允许「系统内部任务(无HTTP角色)」或「SUPER_ADMIN未选定医院」跳过租户过滤；
+                // 未绑定身份的微信用户(role=NONE)或缺失hospitalId的普通角色严禁绕过多租户隔离！
+                if (TenantContext.getHospitalId() == null) {
+                    String role = UserContext.getRole();
+                    return role == null || "SUPER_ADMIN".equals(role);
+                }
+                return false;
             }
         }));
 

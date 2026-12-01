@@ -1333,23 +1333,33 @@ public class PatientServiceImpl extends ServiceImpl<PatientMapper, Patient> impl
         vo.setLast24hOutput(out24h);
         vo.setLast24hBalance(balance24h);
 
-        // 规则1：24小时内，（从当前时间开始算）尿量 < 400ml，标红
-        // 用户明确需求：数据为0 也要纳入统计给出警示（0ml为临床无尿/极重度少尿）
+        // 规则1：24小时内（从当前时间往前倒推24小时）尿量 < 400ml，标红
+        // T1-10 / T1-11：仅对开启测出入量医嘱且入院已满12小时的患者触发少尿预警，彻底消除新入院与不测患者的假报警
         boolean needIo = p.getNeedIoRecord() == null || p.getNeedIoRecord() == 1;
-        boolean urineAlert = needIo && urine24h.compareTo(new BigDecimal("400")) < 0;
+        boolean admittedUnder12Hours = false;
+        if (p.getCreateTime() != null) {
+            LocalDateTime now = LocalDateTime.now();
+            LocalDateTime created = LocalDateTime.ofInstant(p.getCreateTime().toInstant(), java.time.ZoneId.systemDefault());
+            boolean admittedTodayOrLater = p.getAdmissionDate() == null
+                    || !p.getAdmissionDate().isBefore(now.toLocalDate());
+            if (admittedTodayOrLater && Duration.between(created, now).toHours() < 12) {
+                admittedUnder12Hours = true;
+            }
+        }
+        boolean urineAlert = needIo && !admittedUnder12Hours && urine24h.compareTo(new BigDecimal("400")) < 0;
 
-        // 规则2：入量-出量差值 > 1000ml，标红
-        boolean balanceAlert = vo.getTodayBalance().compareTo(new BigDecimal("1000")) > 0
-                || balance24h.compareTo(new BigDecimal("1000")) > 0;
+        // 规则2：入量-出量差值 > 1000ml，标红（仅测出入量患者）
+        boolean balanceAlert = needIo && (vo.getTodayBalance().compareTo(new BigDecimal("1000")) > 0
+                || balance24h.compareTo(new BigDecimal("1000")) > 0);
 
-        // 规则3：入量中静脉输液 > 3000ml，标黄色
-        boolean ivAlert = vo.getTodayIv().compareTo(new BigDecimal("3000")) > 0
-                || iv24h.compareTo(new BigDecimal("3000")) > 0;
+        // 规则3：入量中静脉输液 > 3000ml，标黄色（仅测出入量患者）
+        boolean ivAlert = needIo && (vo.getTodayIv().compareTo(new BigDecimal("3000")) > 0
+                || iv24h.compareTo(new BigDecimal("3000")) > 0);
 
         vo.setIsUrineAlert(urineAlert);
         vo.setIsBalanceAlert(balanceAlert);
         vo.setIsIvAlert(ivAlert);
-        vo.setIsAbnormal(urineAlert || balanceAlert || ivAlert || (summary != null && summary.getIsAbnormal() != null && summary.getIsAbnormal() == 1));
+        vo.setIsAbnormal(needIo && (urineAlert || balanceAlert || ivAlert));
 
         StringBuilder reason = new StringBuilder();
         if (urineAlert) {

@@ -29,6 +29,7 @@ public class OutputRecord implements Serializable {
     private Long recorderId;
     private String recorderRole; // NURSE, PATIENT
     private String remark;
+    private String clientRequestId; // 前端幂等请求ID（弱网/离线重传防重）
 
     @TableLogic
     private Integer isDeleted;

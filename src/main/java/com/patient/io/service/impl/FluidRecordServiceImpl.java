@@ -12,9 +12,12 @@ import com.patient.io.dto.RecordOutputDTO;
 import com.patient.io.entity.*;
 import com.patient.io.mapper.*;
 import com.patient.io.service.FluidRecordService;
+import com.patient.io.service.RecordAuditService;
+import com.patient.io.util.ClinicalDateUtil;
 import com.patient.io.vo.*;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -22,8 +25,10 @@ import javax.servlet.http.HttpServletResponse;
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.net.URLEncoder;
+import java.time.Duration;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
 import java.util.function.Function;
@@ -62,6 +67,64 @@ public class FluidRecordServiceImpl implements FluidRecordService {
 
     @Autowired
     private RecordCorrectionRequestMapper recordCorrectionRequestMapper;
+
+    @Autowired(required = false)
+    private RecordAuditService recordAuditService;
+
+    private int resolveWardCutoffHour(Long wardId) {
+        if (wardId == null) {
+            return ClinicalDateUtil.DEFAULT_CUTOFF_HOUR;
+        }
+        Ward ward = wardMapper.selectById(wardId);
+        return ClinicalDateUtil.normalizeCutoffHour(ward != null ? ward.getIoCutoffHour() : null);
+    }
+
+    /**
+     * 判断患者是否满足「24小时少尿(<400ml)」报警前置条件（T1-10 / T1-11）：
+     * 1. 未开启测出入量医嘱（needIoRecord == 0）直接不报警；
+     * 2. 刚入院不满 12 小时的新患者暂不报 24h 少尿，消除假阳性。
+     */
+    private boolean isEligibleForOliguriaAlert(Patient patient) {
+        if (patient == null) {
+            return false;
+        }
+        if (patient.getNeedIoRecord() != null && patient.getNeedIoRecord() == 0) {
+            return false;
+        }
+        LocalDateTime now = LocalDateTime.now();
+        if (patient.getCreateTime() != null) {
+            LocalDateTime created = LocalDateTime.ofInstant(patient.getCreateTime().toInstant(), ZoneId.systemDefault());
+            // 若入院日期为今天或之后，且建档距今不满 12 小时，不触发 24h 少尿假报警
+            boolean admittedTodayOrLater = patient.getAdmissionDate() == null
+                    || !patient.getAdmissionDate().isBefore(now.toLocalDate());
+            if (admittedTodayOrLater && Duration.between(created, now).toHours() < 12) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * 查询患者过去滚动 24 小时累计尿量（用于当前进行中统计日的精准少尿判定，避免早晨喝一口水就报少尿）
+     */
+    private BigDecimal queryRolling24hUrine(Long patientId) {
+        LocalDateTime now = LocalDateTime.now();
+        LocalDateTime since = now.minusHours(24);
+        List<OutputRecord> list = outputRecordMapper.selectList(
+                new LambdaQueryWrapper<OutputRecord>()
+                        .select(OutputRecord::getAmount)
+                        .eq(OutputRecord::getPatientId, patientId)
+                        .eq(OutputRecord::getOutputType, "URINE")
+                        .ge(OutputRecord::getRecordTime, since)
+                        .le(OutputRecord::getRecordTime, now));
+        BigDecimal total = BigDecimal.ZERO;
+        for (OutputRecord r : list) {
+            if (r.getAmount() != null) {
+                total = total.add(r.getAmount());
+            }
+        }
+        return total;
+    }
 
     private static final DateTimeFormatter TIME_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm");
 
@@ -161,6 +224,20 @@ public class FluidRecordServiceImpl implements FluidRecordService {
         }
         checkRecordPermission(patient);
 
+        // T1-02: 前端幂等键防重（弱网超时或离线补传场景）
+        String clientReqId = StrUtil.trimToNull(dto.getClientRequestId());
+        if (clientReqId != null) {
+            IntakeRecord existed = intakeRecordMapper.selectOne(
+                    new LambdaQueryWrapper<IntakeRecord>()
+                            .eq(IntakeRecord::getClientRequestId, clientReqId)
+                            .last("LIMIT 1"));
+            if (existed != null) {
+                return existed.getId();
+            }
+        }
+
+        int cutoffHour = resolveWardCutoffHour(patient.getWardId());
+
         IntakeRecord record = new IntakeRecord();
         record.setPatientId(patient.getId());
         record.setWardId(patient.getWardId());
@@ -169,7 +246,7 @@ public class FluidRecordServiceImpl implements FluidRecordService {
         record.setItemName(dto.getItemName());
         record.setAmount(dto.getAmount());
         record.setRecordTime(dto.getRecordTime());
-        record.setRecordDate(dto.getRecordTime().toLocalDate());
+        record.setRecordDate(ClinicalDateUtil.resolveClinicalDate(dto.getRecordTime(), cutoffHour));
         Long currentUserId = UserContext.getUserId();
         String currentRole = UserContext.getRole();
         boolean isSelfPatient = "PATIENT".equalsIgnoreCase(currentRole)
@@ -177,10 +254,24 @@ public class FluidRecordServiceImpl implements FluidRecordService {
         record.setRecorderId(currentUserId != null ? currentUserId : 0L);
         record.setRecorderRole(isSelfPatient ? "PATIENT" : (StrUtil.isNotBlank(currentRole) ? currentRole : "NURSE"));
         record.setRemark(dto.getRemark());
+        record.setClientRequestId(clientReqId);
 
-        intakeRecordMapper.insert(record);
+        try {
+            intakeRecordMapper.insert(record);
+        } catch (DuplicateKeyException e) {
+            if (clientReqId != null) {
+                IntakeRecord existed = intakeRecordMapper.selectOne(
+                        new LambdaQueryWrapper<IntakeRecord>()
+                                .eq(IntakeRecord::getClientRequestId, clientReqId)
+                                .last("LIMIT 1"));
+                if (existed != null) {
+                    return existed.getId();
+                }
+            }
+            throw e;
+        }
 
-        // 刷新当日汇总
+        // 刷新当日临床统计汇总
         refreshDailySummary(patient.getId(), record.getRecordDate());
         return record.getId();
     }
@@ -194,6 +285,20 @@ public class FluidRecordServiceImpl implements FluidRecordService {
         }
         checkRecordPermission(patient);
 
+        // T1-02: 前端幂等键防重（弱网超时或离线补传场景）
+        String clientReqId = StrUtil.trimToNull(dto.getClientRequestId());
+        if (clientReqId != null) {
+            OutputRecord existed = outputRecordMapper.selectOne(
+                    new LambdaQueryWrapper<OutputRecord>()
+                            .eq(OutputRecord::getClientRequestId, clientReqId)
+                            .last("LIMIT 1"));
+            if (existed != null) {
+                return existed.getId();
+            }
+        }
+
+        int cutoffHour = resolveWardCutoffHour(patient.getWardId());
+
         OutputRecord record = new OutputRecord();
         record.setPatientId(patient.getId());
         record.setWardId(patient.getWardId());
@@ -201,7 +306,7 @@ public class FluidRecordServiceImpl implements FluidRecordService {
         record.setAmount(dto.getAmount());
         record.setNatureOrColor(dto.getNatureOrColor());
         record.setRecordTime(dto.getRecordTime());
-        record.setRecordDate(dto.getRecordTime().toLocalDate());
+        record.setRecordDate(ClinicalDateUtil.resolveClinicalDate(dto.getRecordTime(), cutoffHour));
         Long currentUserId = UserContext.getUserId();
         String currentRole = UserContext.getRole();
         boolean isSelfPatient = "PATIENT".equalsIgnoreCase(currentRole)
@@ -209,8 +314,22 @@ public class FluidRecordServiceImpl implements FluidRecordService {
         record.setRecorderId(currentUserId != null ? currentUserId : 0L);
         record.setRecorderRole(isSelfPatient ? "PATIENT" : (StrUtil.isNotBlank(currentRole) ? currentRole : "NURSE"));
         record.setRemark(dto.getRemark());
+        record.setClientRequestId(clientReqId);
 
-        outputRecordMapper.insert(record);
+        try {
+            outputRecordMapper.insert(record);
+        } catch (DuplicateKeyException e) {
+            if (clientReqId != null) {
+                OutputRecord existed = outputRecordMapper.selectOne(
+                        new LambdaQueryWrapper<OutputRecord>()
+                                .eq(OutputRecord::getClientRequestId, clientReqId)
+                                .last("LIMIT 1"));
+                if (existed != null) {
+                    return existed.getId();
+                }
+            }
+            throw e;
+        }
 
         refreshDailySummary(patient.getId(), record.getRecordDate());
         return record.getId();
@@ -218,10 +337,125 @@ public class FluidRecordServiceImpl implements FluidRecordService {
 
     @Override
     @Transactional(rollbackFor = Exception.class)
+    public void updateIntakeRecord(Long recordId, RecordIntakeDTO dto) {
+        if ("PATIENT".equalsIgnoreCase(UserContext.getRole())) {
+            throw new BusinessException(403, "患者不可直接修订历史记录，请提交核对反馈或 5 分钟内撤销");
+        }
+        IntakeRecord existing = intakeRecordMapper.selectById(recordId);
+        if (existing == null) {
+            throw new BusinessException("入量记录不存在或已删除");
+        }
+        Patient patient = patientMapper.selectById(existing.getPatientId());
+        if (patient == null) {
+            throw new BusinessException("病人档案不存在");
+        }
+        checkRecordPermission(patient);
+
+        IntakeRecord beforeSnapshot = new IntakeRecord();
+        beforeSnapshot.setId(existing.getId());
+        beforeSnapshot.setPatientId(existing.getPatientId());
+        beforeSnapshot.setItemName(existing.getItemName());
+        beforeSnapshot.setAmount(existing.getAmount());
+        beforeSnapshot.setRecordTime(existing.getRecordTime());
+
+        LocalDate oldDate = existing.getRecordDate();
+        int cutoffHour = resolveWardCutoffHour(patient.getWardId());
+        LocalDateTime newTime = dto.getRecordTime() != null ? dto.getRecordTime() : existing.getRecordTime();
+        LocalDate newDate = ClinicalDateUtil.resolveClinicalDate(newTime, cutoffHour);
+
+        if (StrUtil.isNotBlank(dto.getIntakeType())) {
+            existing.setIntakeType(dto.getIntakeType());
+        }
+        if (StrUtil.isNotBlank(dto.getSubType())) {
+            existing.setSubType(dto.getSubType());
+        }
+        if (StrUtil.isNotBlank(dto.getItemName())) {
+            existing.setItemName(dto.getItemName().trim());
+        }
+        existing.setAmount(dto.getAmount());
+        existing.setRecordTime(newTime);
+        existing.setRecordDate(newDate);
+        existing.setRemark(dto.getRemark());
+
+        intakeRecordMapper.updateById(existing);
+        if (recordAuditService != null) {
+            recordAuditService.logIntakeEdit(beforeSnapshot, existing, dto.getEditReason());
+        }
+
+        refreshDailySummary(patient.getId(), newDate);
+        if (oldDate != null && !oldDate.equals(newDate)) {
+            refreshDailySummary(patient.getId(), oldDate);
+        }
+        closeCorrectionRequests(recordId, "INTAKE");
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public void updateOutputRecord(Long recordId, RecordOutputDTO dto) {
+        if ("PATIENT".equalsIgnoreCase(UserContext.getRole())) {
+            throw new BusinessException(403, "患者不可直接修订历史记录，请提交核对反馈或 5 分钟内撤销");
+        }
+        OutputRecord existing = outputRecordMapper.selectById(recordId);
+        if (existing == null) {
+            throw new BusinessException("出量记录不存在或已删除");
+        }
+        Patient patient = patientMapper.selectById(existing.getPatientId());
+        if (patient == null) {
+            throw new BusinessException("病人档案不存在");
+        }
+        checkRecordPermission(patient);
+
+        OutputRecord beforeSnapshot = new OutputRecord();
+        beforeSnapshot.setId(existing.getId());
+        beforeSnapshot.setPatientId(existing.getPatientId());
+        beforeSnapshot.setOutputType(existing.getOutputType());
+        beforeSnapshot.setAmount(existing.getAmount());
+        beforeSnapshot.setNatureOrColor(existing.getNatureOrColor());
+        beforeSnapshot.setRecordTime(existing.getRecordTime());
+
+        LocalDate oldDate = existing.getRecordDate();
+        int cutoffHour = resolveWardCutoffHour(patient.getWardId());
+        LocalDateTime newTime = dto.getRecordTime() != null ? dto.getRecordTime() : existing.getRecordTime();
+        LocalDate newDate = ClinicalDateUtil.resolveClinicalDate(newTime, cutoffHour);
+
+        if (StrUtil.isNotBlank(dto.getOutputType())) {
+            existing.setOutputType(dto.getOutputType());
+        }
+        existing.setAmount(dto.getAmount());
+        if (dto.getNatureOrColor() != null) {
+            existing.setNatureOrColor(dto.getNatureOrColor());
+        }
+        existing.setRecordTime(newTime);
+        existing.setRecordDate(newDate);
+        existing.setRemark(dto.getRemark());
+
+        outputRecordMapper.updateById(existing);
+        if (recordAuditService != null) {
+            recordAuditService.logOutputEdit(beforeSnapshot, existing, dto.getEditReason());
+        }
+
+        refreshDailySummary(patient.getId(), newDate);
+        if (oldDate != null && !oldDate.equals(newDate)) {
+            refreshDailySummary(patient.getId(), oldDate);
+        }
+        closeCorrectionRequests(recordId, "OUTPUT");
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
     public void deleteIntakeRecord(Long recordId) {
+        deleteIntakeRecord(recordId, null);
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public void deleteIntakeRecord(Long recordId, String reason) {
         IntakeRecord record = intakeRecordMapper.selectById(recordId);
         if (record != null) {
-            checkDeletePermission(record.getRecorderId(), record.getRecorderRole(), record.getRecordTime());
+            checkDeletePermission(record.getPatientId(), record.getRecorderId(), record.getRecorderRole(), record.getRecordTime());
+            if (recordAuditService != null) {
+                recordAuditService.logIntakeDelete(recordId, reason);
+            }
             intakeRecordMapper.deleteById(recordId);
             refreshDailySummary(record.getPatientId(), record.getRecordDate());
         }
@@ -230,26 +464,46 @@ public class FluidRecordServiceImpl implements FluidRecordService {
     }
 
     /**
-     * 患者只能撤销本人 5 分钟内填写的记录；医护按原权限执行
+     * T1-01 删除权限严格校验：
+     * - 患者：只能撤销本人绑定患者 + 本人填写 + 5 分钟内的记录；
+     * - 医护：必须校验同租户患者存在 + 责任床位管辖权（普通护士不可删非管辖床位记录）。
      */
-    private void checkDeletePermission(Long recorderId, String recorderRole, LocalDateTime recordTime) {
-        if (!"PATIENT".equals(UserContext.getRole())) {
+    private void checkDeletePermission(Long patientId, Long recorderId, String recorderRole, LocalDateTime recordTime) {
+        Patient patient = patientId != null ? patientMapper.selectById(patientId) : null;
+        if (patient == null) {
+            throw new BusinessException(403, "病人档案不存在或无权操作");
+        }
+        if ("PATIENT".equals(UserContext.getRole())) {
+            Long currentUserId = UserContext.getUserId();
+            if (currentUserId == null || !currentUserId.equals(patient.getBoundUserId())) {
+                throw new BusinessException(403, "无权操作其他患者的记录");
+            }
+            if (recorderId == null || !recorderId.equals(currentUserId) || !"PATIENT".equals(recorderRole)) {
+                throw new BusinessException(403, "只能撤销本人填写的记录");
+            }
+            if (recordTime != null && recordTime.isBefore(LocalDateTime.now().minusMinutes(5))) {
+                throw new BusinessException("超过 5 分钟的记录无法自行撤销，请联系护士");
+            }
             return;
         }
-        if (recorderId == null || !recorderId.equals(UserContext.getUserId()) || !"PATIENT".equals(recorderRole)) {
-            throw new BusinessException(403, "只能撤销本人填写的记录");
-        }
-        if (recordTime != null && recordTime.isBefore(LocalDateTime.now().minusMinutes(5))) {
-            throw new BusinessException("超过 5 分钟的记录无法自行撤销，请联系护士");
-        }
+        checkRecordPermission(patient);
     }
 
     @Override
     @Transactional(rollbackFor = Exception.class)
     public void deleteOutputRecord(Long recordId) {
+        deleteOutputRecord(recordId, null);
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public void deleteOutputRecord(Long recordId, String reason) {
         OutputRecord record = outputRecordMapper.selectById(recordId);
         if (record != null) {
-            checkDeletePermission(record.getRecorderId(), record.getRecorderRole(), record.getRecordTime());
+            checkDeletePermission(record.getPatientId(), record.getRecorderId(), record.getRecorderRole(), record.getRecordTime());
+            if (recordAuditService != null) {
+                recordAuditService.logOutputDelete(recordId, reason);
+            }
             outputRecordMapper.deleteById(recordId);
             refreshDailySummary(record.getPatientId(), record.getRecordDate());
         }
@@ -263,7 +517,13 @@ public class FluidRecordServiceImpl implements FluidRecordService {
             throw new BusinessException("病人档案不存在");
         }
 
-        // 查询当日入量明细
+        int cutoffHour = resolveWardCutoffHour(patient.getWardId());
+        LocalDate currentClinicalDate = ClinicalDateUtil.currentClinicalDate(cutoffHour);
+        if (date == null) {
+            date = currentClinicalDate;
+        }
+
+        // 查询当日临床统计周期的入量明细（优先按 recordDate，兼容历史按时间段）
         LambdaQueryWrapper<IntakeRecord> inWrapper = new LambdaQueryWrapper<>();
         inWrapper.eq(IntakeRecord::getPatientId, patientId)
                 .eq(IntakeRecord::getRecordDate, date)
@@ -404,6 +664,8 @@ public class FluidRecordServiceImpl implements FluidRecordService {
         vo.setPatientName(patient.getPatientName());
         vo.setBedNo(patient.getBedNo());
         vo.setDate(date);
+        vo.setCutoffHour(cutoffHour);
+        vo.setPeriodLabel(ClinicalDateUtil.formatPeriodLabel(date, cutoffHour));
 
         vo.setTotalIntake(totalIntake);
         vo.setTotalOutput(totalOutput);
@@ -419,25 +681,38 @@ public class FluidRecordServiceImpl implements FluidRecordService {
         vo.setDrainageOutput(drainageOutput);
         vo.setOtherOutput(otherOutput);
 
-        // 临床异常预警与三大标红/标黄规则：
-        // 1. 24小时 尿量<400ML，标红
+        // 临床异常预警与三大标红/标黄规则（T1-10 / T1-11 精准防假报）：
+        // 1. 24小时少尿(<400ml/标红)：
+        //    - 未开启测出入量医嘱或刚入院不满12小时的新患者不触发；
+        //    - 已结束的历史统计日按当日尿量 < 400ml 判定；
+        //    - 当前进行中的统计日按「过去滚动24小时累计尿量 < 400ml」判定，彻底消除早晨刚喝一口水就报少尿的假报警。
         // 2. 入量-出量差值>1000ML，标红
         // 3. 静脉输液>3000ML，标黄色
+        boolean needIo = patient.getNeedIoRecord() == null || patient.getNeedIoRecord() == 1;
         boolean isUrineAlert = false;
         boolean isBalanceAlert = false;
         boolean isIvAlert = false;
         StringBuilder reason = new StringBuilder();
 
-        boolean hasAnyActivity = totalIntake.compareTo(BigDecimal.ZERO) > 0 || totalOutput.compareTo(BigDecimal.ZERO) > 0;
-        if ((date.isBefore(LocalDate.now()) || hasAnyActivity) && urineOutput.compareTo(new BigDecimal("400")) < 0) {
-            isUrineAlert = true;
-            reason.append("24小时少尿(<400ml/标红); ");
+        if (isEligibleForOliguriaAlert(patient)) {
+            if (date.isBefore(currentClinicalDate)) {
+                if (urineOutput.compareTo(new BigDecimal("400")) < 0) {
+                    isUrineAlert = true;
+                    reason.append("24小时少尿(<400ml/标红); ");
+                }
+            } else if (date.equals(currentClinicalDate)) {
+                BigDecimal rolling24hUrine = queryRolling24hUrine(patientId);
+                if (rolling24hUrine.compareTo(new BigDecimal("400")) < 0) {
+                    isUrineAlert = true;
+                    reason.append("近24小时少尿(").append(rolling24hUrine.stripTrailingZeros().toPlainString()).append("ml<400ml/标红); ");
+                }
+            }
         }
-        if (netBalance.compareTo(new BigDecimal("1000")) > 0) {
+        if (needIo && netBalance.compareTo(new BigDecimal("1000")) > 0) {
             isBalanceAlert = true;
             reason.append("入量-出量差值>1000ml(严重正平衡/标红); ");
         }
-        if (ivIntake.compareTo(new BigDecimal("3000")) > 0) {
+        if (needIo && ivIntake.compareTo(new BigDecimal("3000")) > 0) {
             isIvAlert = true;
             reason.append("静脉输液>3000ml(高容量负荷/标黄); ");
         }
@@ -1092,6 +1367,7 @@ public class FluidRecordServiceImpl implements FluidRecordService {
         if ("ORAL".equalsIgnoreCase(type)) return "口服(" + itemName + ")";
         if ("IV".equalsIgnoreCase(type)) return "静脉输液(" + itemName + ")";
         if ("NASOGASTRIC".equalsIgnoreCase(type)) return "鼻饲(" + itemName + ")";
+        if ("BLOOD".equalsIgnoreCase(type)) return "输血/血制品(" + itemName + ")";
         return itemName;
     }
 
@@ -1100,7 +1376,8 @@ public class FluidRecordServiceImpl implements FluidRecordService {
         if ("STOOL".equalsIgnoreCase(type)) return "大便量";
         if ("GASTRO_DRAINAGE".equalsIgnoreCase(type)) return "胃肠减压引流";
         if ("CHEST_DRAINAGE".equalsIgnoreCase(type)) return "胸腹水引流";
-        if ("OTHER_DRAINAGE".equalsIgnoreCase(type)) return "引流液";
+        if ("OTHER_DRAINAGE".equalsIgnoreCase(type)) return "其他引流液";
+        if ("VOMIT_BLOOD".equalsIgnoreCase(type)) return "呕吐/失血";
         return "排泄物";
     }
 }

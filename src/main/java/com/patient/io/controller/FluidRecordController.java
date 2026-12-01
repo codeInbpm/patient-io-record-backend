@@ -44,19 +44,31 @@ public class FluidRecordController {
         return Result.success(fluidRecordService.recordOutput(dto));
     }
 
+    @PutMapping("/intake/{id}")
+    public Result<Void> updateIntakeRecord(@PathVariable Long id,
+                                           @RequestBody @Validated RecordIntakeDTO dto) {
+        fluidRecordService.updateIntakeRecord(id, dto);
+        return Result.success();
+    }
+
+    @PutMapping("/output/{id}")
+    public Result<Void> updateOutputRecord(@PathVariable Long id,
+                                           @RequestBody @Validated RecordOutputDTO dto) {
+        fluidRecordService.updateOutputRecord(id, dto);
+        return Result.success();
+    }
+
     @DeleteMapping("/intake/{id}")
     public Result<Void> deleteIntakeRecord(@PathVariable Long id,
                                            @RequestParam(required = false) String reason) {
-        recordAuditService.logIntakeDelete(id, reason);
-        fluidRecordService.deleteIntakeRecord(id);
+        fluidRecordService.deleteIntakeRecord(id, reason);
         return Result.success();
     }
 
     @DeleteMapping("/output/{id}")
     public Result<Void> deleteOutputRecord(@PathVariable Long id,
                                            @RequestParam(required = false) String reason) {
-        recordAuditService.logOutputDelete(id, reason);
-        fluidRecordService.deleteOutputRecord(id);
+        fluidRecordService.deleteOutputRecord(id, reason);
         return Result.success();
     }
 
@@ -127,9 +139,6 @@ public class FluidRecordController {
     public Result<DailyBalanceVO> getDailyBalance(
             @RequestParam Long patientId,
             @RequestParam(required = false) @DateTimeFormat(pattern = "yyyy-MM-dd") LocalDate date) {
-        if (date == null) {
-            date = LocalDate.now();
-        }
         return Result.success(fluidRecordService.getDailyBalance(patientId, date));
     }
 

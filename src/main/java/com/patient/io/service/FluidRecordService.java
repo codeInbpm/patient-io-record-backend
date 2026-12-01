@@ -14,8 +14,12 @@ import java.util.List;
 public interface FluidRecordService {
     Long recordIntake(RecordIntakeDTO dto);
     Long recordOutput(RecordOutputDTO dto);
+    void updateIntakeRecord(Long recordId, RecordIntakeDTO dto);
+    void updateOutputRecord(Long recordId, RecordOutputDTO dto);
     void deleteIntakeRecord(Long recordId);
+    void deleteIntakeRecord(Long recordId, String reason);
     void deleteOutputRecord(Long recordId);
+    void deleteOutputRecord(Long recordId, String reason);
     DailyBalanceVO getDailyBalance(Long patientId, LocalDate date);
     List<DailySummary> getHistoricalDailySummaries(Long patientId, Integer days);
     void refreshDailySummary(Long patientId, LocalDate date);

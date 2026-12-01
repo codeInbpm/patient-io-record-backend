@@ -14,6 +14,7 @@ import com.patient.io.dto.InfusionPatrolDTO;
 import com.patient.io.entity.*;
 import com.patient.io.mapper.*;
 import com.patient.io.service.InfusionService;
+import com.patient.io.util.ClinicalDateUtil;
 import com.patient.io.vo.InfusionVO;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -42,6 +43,7 @@ public class InfusionServiceImpl implements InfusionService {
     private final SysAdminUserMapper sysAdminUserMapper;
     private final DrugDictMapper drugDictMapper;
     private final InfusionPatrolMapper infusionPatrolMapper;
+    private final WardMapper wardMapper;
 
     @Override
     @Transactional(rollbackFor = Exception.class)
@@ -88,8 +90,11 @@ public class InfusionServiceImpl implements InfusionService {
             intake.setSubType("CUSTOM");
             intake.setItemName((StrUtil.isNotBlank(dto.getUsageType()) ? dto.getUsageType() : "ivg") + " (补液)");
             intake.setAmount(BigDecimal.valueOf(dto.getCapacity()));
-            intake.setRecordTime(dto.getStartTime() != null ? dto.getStartTime() : LocalDateTime.now());
-            intake.setRecordDate(intake.getRecordTime().toLocalDate());
+            LocalDateTime intakeTime = dto.getStartTime() != null ? dto.getStartTime() : LocalDateTime.now();
+            Ward ward = patient.getWardId() != null ? wardMapper.selectById(patient.getWardId()) : null;
+            int cutoffHour = ClinicalDateUtil.normalizeCutoffHour(ward != null ? ward.getIoCutoffHour() : null);
+            intake.setRecordTime(intakeTime);
+            intake.setRecordDate(ClinicalDateUtil.resolveClinicalDate(intakeTime, cutoffHour));
             intake.setRecorderId(currentUserId != null ? currentUserId : 1L);
             intake.setRecorderRole("NURSE");
             intake.setRemark("由补液记录单自动生成" + (StrUtil.isNotBlank(drugText) ? ": " + drugText : ""));

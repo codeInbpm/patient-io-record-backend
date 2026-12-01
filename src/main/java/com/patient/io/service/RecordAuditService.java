@@ -55,6 +55,34 @@ public class RecordAuditService {
         }
     }
 
+    public void logIntakeEdit(IntakeRecord before, IntakeRecord after, String reason) {
+        try {
+            if (before == null || after == null) return;
+            String detail = String.format("[修订] %s %sml -> %s %sml%s",
+                    before.getItemName(), before.getAmount(),
+                    after.getItemName(), after.getAmount(),
+                    (reason != null && !reason.trim().isEmpty()) ? (" | 原因: " + reason.trim()) : "");
+            insert("INTAKE", before.getId(), before.getPatientId(), after.getAmount(),
+                    after.getItemName(), after.getRecordTime(), detail);
+        } catch (Exception e) {
+            log.warn("记录入量修订留痕失败: {}", e.getMessage());
+        }
+    }
+
+    public void logOutputEdit(OutputRecord before, OutputRecord after, String reason) {
+        try {
+            if (before == null || after == null) return;
+            String detail = String.format("[修订] %s %sml(%s) -> %s %sml(%s)%s",
+                    before.getOutputType(), before.getAmount(), before.getNatureOrColor() == null ? "" : before.getNatureOrColor(),
+                    after.getOutputType(), after.getAmount(), after.getNatureOrColor() == null ? "" : after.getNatureOrColor(),
+                    (reason != null && !reason.trim().isEmpty()) ? (" | 原因: " + reason.trim()) : "");
+            insert("OUTPUT", before.getId(), before.getPatientId(), after.getAmount(),
+                    after.getOutputType(), after.getRecordTime(), detail);
+        } catch (Exception e) {
+            log.warn("记录出量修订留痕失败: {}", e.getMessage());
+        }
+    }
+
     private void insert(String category, Long recordId, Long patientId, BigDecimal amount,
                         String itemName, LocalDateTime recordTime, String reason) {
         RecordDeleteLog logEntity = new RecordDeleteLog();

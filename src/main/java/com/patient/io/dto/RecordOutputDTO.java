@@ -28,4 +28,10 @@ public class RecordOutputDTO {
     private LocalDateTime recordTime;
 
     private String remark;
+
+    /** 前端生成的幂等请求ID（UUID），防止弱网超时重传造成重复入库 */
+    private String clientRequestId;
+
+    /** 修订记录时的修改原因（仅 PUT 修订接口使用） */
+    private String editReason;
 }
