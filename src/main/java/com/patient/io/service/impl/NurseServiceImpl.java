@@ -1,6 +1,7 @@
 package com.patient.io.service.impl;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.patient.io.common.BusinessException;
 import com.patient.io.common.TenantContext;
 import com.patient.io.common.UserContext;
@@ -332,15 +333,14 @@ public class NurseServiceImpl implements NurseService {
 
         Long boundUserId = nurse.getBoundUserId();
         if (boundUserId != null) {
-            SysUser user = sysUserMapper.selectById(boundUserId);
-            if (user != null) {
-                user.setRole("NONE");
-                user.setBindStatus(0);
-                user.setBindRefId(null);
-                sysUserMapper.updateById(user);
-            }
-            nurse.setBoundUserId(null);
-            nurseMapper.updateById(nurse);
+            sysUserMapper.update(null, new LambdaUpdateWrapper<SysUser>()
+                    .eq(SysUser::getId, boundUserId)
+                    .set(SysUser::getRole, "NONE")
+                    .set(SysUser::getBindStatus, 0)
+                    .set(SysUser::getBindRefId, null));
+            nurseMapper.update(null, new LambdaUpdateWrapper<Nurse>()
+                    .eq(Nurse::getId, nurseId)
+                    .set(Nurse::getBoundUserId, null));
         }
     }
 

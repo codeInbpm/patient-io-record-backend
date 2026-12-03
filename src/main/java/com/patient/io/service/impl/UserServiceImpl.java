@@ -4,6 +4,7 @@ import cn.hutool.http.HttpUtil;
 import cn.hutool.json.JSONObject;
 import cn.hutool.json.JSONUtil;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
 import com.patient.io.common.BusinessException;
 import com.patient.io.common.UserContext;
@@ -267,26 +268,23 @@ public class UserServiceImpl extends ServiceImpl<SysUserMapper, SysUser> impleme
 
         if ("HEAD_NURSE".equals(user.getRole()) || "NURSE".equals(user.getRole())) {
             if (user.getBindRefId() != null) {
-                Nurse nurse = nurseMapper.selectById(user.getBindRefId());
-                if (nurse != null) {
-                    nurse.setBoundUserId(null);
-                    nurseMapper.updateById(nurse);
-                }
+                nurseMapper.update(null, new LambdaUpdateWrapper<Nurse>()
+                        .eq(Nurse::getId, user.getBindRefId())
+                        .set(Nurse::getBoundUserId, null));
             }
         } else if ("PATIENT".equals(user.getRole())) {
             if (user.getBindRefId() != null) {
-                Patient patient = patientMapper.selectById(user.getBindRefId());
-                if (patient != null) {
-                    patient.setBoundUserId(null);
-                    patientMapper.updateById(patient);
-                }
+                patientMapper.update(null, new LambdaUpdateWrapper<Patient>()
+                        .eq(Patient::getId, user.getBindRefId())
+                        .set(Patient::getBoundUserId, null));
             }
         }
 
-        user.setRole("NONE");
-        user.setBindStatus(0);
-        user.setBindRefId(null);
-        updateById(user);
+        update(null, new LambdaUpdateWrapper<SysUser>()
+                .eq(SysUser::getId, userId)
+                .set(SysUser::getRole, "NONE")
+                .set(SysUser::getBindStatus, 0)
+                .set(SysUser::getBindRefId, null));
     }
 
     @Override

@@ -520,15 +520,14 @@ public class PatientServiceImpl extends ServiceImpl<PatientMapper, Patient> impl
         }
         Long boundUserId = patient.getBoundUserId();
         if (boundUserId != null) {
-            SysUser user = userMapper.selectById(boundUserId);
-            if (user != null) {
-                user.setRole("NONE");
-                user.setBindStatus(0);
-                user.setBindRefId(null);
-                userMapper.updateById(user);
-            }
-            patient.setBoundUserId(null);
-            updateById(patient);
+            userMapper.update(null, new LambdaUpdateWrapper<SysUser>()
+                    .eq(SysUser::getId, boundUserId)
+                    .set(SysUser::getRole, "NONE")
+                    .set(SysUser::getBindStatus, 0)
+                    .set(SysUser::getBindRefId, null));
+            update(null, new LambdaUpdateWrapper<Patient>()
+                    .eq(Patient::getId, patientId)
+                    .set(Patient::getBoundUserId, null));
         }
     }
 
