@@ -49,7 +49,12 @@ public final class DictDefaults {
 
     static {
         ALL.add(new TypeDef("patient_type", "人群类别", "住院病患人群划分，影响出入量参考值",
-                Arrays.asList(i("ADULT", "成人"), i("INFANT", "婴儿"))));
+                Arrays.asList(
+                        i("ADULT", "成人"),
+                        i("ELDERLY", "老年"),
+                        i("CHILD", "儿童"),
+                        i("INFANT", "婴儿"),
+                        i("MATERNAL", "孕产妇"))));
 
         ALL.add(new TypeDef("admission_type", "入院方式", "平诊/急诊，急诊患者在看板高亮",
                 Arrays.asList(i("ROUTINE", "平诊"), i("EMERGENCY", "急诊"))));
