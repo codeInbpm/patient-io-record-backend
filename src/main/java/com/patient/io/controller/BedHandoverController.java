@@ -47,9 +47,15 @@ public class BedHandoverController {
         return Result.success(bedHandoverService.toggleStar(id));
     }
 
-    /** 删除交班记录 */
+    /** 删除交班记录（兼容 DELETE 与 POST） */
     @DeleteMapping("/note/{id}")
     public Result<Void> deleteNote(@PathVariable("id") Long id) {
+        bedHandoverService.deleteNote(id);
+        return Result.success();
+    }
+
+    @PostMapping("/note/{id}/delete")
+    public Result<Void> deleteNoteByPost(@PathVariable("id") Long id) {
         bedHandoverService.deleteNote(id);
         return Result.success();
     }

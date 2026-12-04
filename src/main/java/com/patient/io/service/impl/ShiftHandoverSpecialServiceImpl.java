@@ -32,6 +32,7 @@ import java.util.stream.Collectors;
 public class ShiftHandoverSpecialServiceImpl implements ShiftHandoverSpecialService {
 
     private final ShiftHandoverSpecialMapper handoverSpecialMapper;
+    private final ShiftHandoverMapper shiftHandoverMapper;
     private final PatientMapper patientMapper;
     private final InfusionRecordMapper infusionRecordMapper;
     private final NurseMapper nurseMapper;
@@ -285,10 +286,7 @@ public class ShiftHandoverSpecialServiceImpl implements ShiftHandoverSpecialServ
             throw new BusinessException("当前交接班表不是「已提交」状态，无法确认接班");
         }
         if (record.getSuccessorConfirmTime() != null) {
-            throw new BusinessException("该交接班表已完成接班签名确认，不可重复提交");
-        }
-        if (dto == null || StrUtil.isBlank(dto.getSignatureUrl())) {
-            throw new BusinessException("请先手写签名，再确认接班");
+            throw new BusinessException("该交接班表已完成接班确认，不可重复提交");
         }
         Long currentUserId = UserContext.getUserId();
         String nurseName = "接班护士";
@@ -306,14 +304,78 @@ public class ShiftHandoverSpecialServiceImpl implements ShiftHandoverSpecialServ
         if (record.getSuccessorNurseId() == null && nurseId != null) {
             record.setSuccessorNurseId(nurseId);
         }
-        if (StrUtil.isNotBlank(dto.getReceiverName())) {
+        if (dto != null && StrUtil.isNotBlank(dto.getReceiverName())) {
             record.setSuccessorNurseName(dto.getReceiverName().trim());
         } else if (StrUtil.isBlank(record.getSuccessorNurseName())) {
             record.setSuccessorNurseName(nurseName);
         }
-        record.setSuccessorSignatureUrl(dto.getSignatureUrl().trim());
+
+        // 优先使用本次传入的手写签名；若在历史清册直接一键确认未传签名，则自动复用该护士最近一次有效手写签名，避免重复签名
+        String signatureUrl = (dto != null && StrUtil.isNotBlank(dto.getSignatureUrl()))
+                ? dto.getSignatureUrl().trim()
+                : findRecentSignatureUrl(nurseId, currentUserId, record.getSuccessorNurseName());
+        if (StrUtil.isNotBlank(signatureUrl)) {
+            record.setSuccessorSignatureUrl(signatureUrl);
+        }
         record.setSuccessorConfirmTime(LocalDateTime.now());
         handoverSpecialMapper.updateById(record);
+    }
+
+    /**
+     * 查找该护士最近一次在活页交班或特殊交接班中留存的手写签名 URL，供快捷确认时自动复用
+     */
+    private String findRecentSignatureUrl(Long nurseId, Long userId, String nurseName) {
+        try {
+            LambdaQueryWrapper<ShiftHandover> sw = new LambdaQueryWrapper<>();
+            sw.isNotNull(ShiftHandover::getSignatureUrl)
+                    .ne(ShiftHandover::getSignatureUrl, "");
+            if (nurseId != null || userId != null) {
+                sw.and(q -> {
+                    boolean added = false;
+                    if (nurseId != null) {
+                        q.eq(ShiftHandover::getReceiverId, nurseId);
+                        added = true;
+                    }
+                    if (userId != null && !userId.equals(nurseId)) {
+                        if (added) q.or();
+                        q.eq(ShiftHandover::getReceiverId, userId);
+                        added = true;
+                    }
+                    if (StrUtil.isNotBlank(nurseName)) {
+                        if (added) q.or();
+                        q.eq(ShiftHandover::getReceiverName, nurseName.trim());
+                    }
+                });
+            } else if (StrUtil.isNotBlank(nurseName)) {
+                sw.eq(ShiftHandover::getReceiverName, nurseName.trim());
+            } else {
+                return null;
+            }
+            sw.orderByDesc(ShiftHandover::getReceiveTime).last("LIMIT 1");
+            ShiftHandover recentShift = shiftHandoverMapper.selectOne(sw);
+            if (recentShift != null && StrUtil.isNotBlank(recentShift.getSignatureUrl())) {
+                return recentShift.getSignatureUrl().trim();
+            }
+
+            LambdaQueryWrapper<ShiftHandoverSpecial> spw = new LambdaQueryWrapper<>();
+            spw.isNotNull(ShiftHandoverSpecial::getSuccessorSignatureUrl)
+                    .ne(ShiftHandoverSpecial::getSuccessorSignatureUrl, "");
+            if (nurseId != null) {
+                spw.eq(ShiftHandoverSpecial::getSuccessorNurseId, nurseId);
+            } else if (StrUtil.isNotBlank(nurseName)) {
+                spw.eq(ShiftHandoverSpecial::getSuccessorNurseName, nurseName.trim());
+            } else {
+                return null;
+            }
+            spw.orderByDesc(ShiftHandoverSpecial::getSuccessorConfirmTime).last("LIMIT 1");
+            ShiftHandoverSpecial recentSpecial = handoverSpecialMapper.selectOne(spw);
+            if (recentSpecial != null && StrUtil.isNotBlank(recentSpecial.getSuccessorSignatureUrl())) {
+                return recentSpecial.getSuccessorSignatureUrl().trim();
+            }
+        } catch (Exception e) {
+            log.debug("查询历史电子签名跳过: {}", e.getMessage());
+        }
+        return null;
     }
 
     @Override

@@ -427,7 +427,24 @@ public class BedHandoverService {
 
     @Transactional(rollbackFor = Exception.class)
     public void deleteNote(Long noteId) {
-        noteMapper.deleteById(noteId);
+        if (noteId == null) {
+            throw new BusinessException("缺少记录ID");
+        }
+        int rows = noteMapper.deleteById(noteId);
+        if (rows == 0) {
+            // 兜底检查：若因历史数据 hospital_id 不一致导致默认租户删除未命中，核验存在后再安全物理删除
+            boolean prevIgnore = TenantContext.isIgnoreTenant();
+            try {
+                TenantContext.setIgnoreTenant(true);
+                WardBedHandoverNote existing = noteMapper.selectById(noteId);
+                if (existing == null) {
+                    return;
+                }
+                noteMapper.deleteById(noteId);
+            } finally {
+                TenantContext.setIgnoreTenant(prevIgnore);
+            }
+        }
     }
 
     /**

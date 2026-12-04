@@ -47,6 +47,8 @@ public class ShiftHandoverVO {
     private String handoverBedNos;
     /** 当前登录护士是否在指定接班名单中（小程序高亮用） */
     private Boolean assignedToMe;
+    /** 当前登录护士是否有权对此交班单进行接班签名（交班人本人及非指定接班人不可代签） */
+    private Boolean canSign;
 
     private LocalDateTime createTime;
     private LocalDateTime updateTime;

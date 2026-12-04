@@ -18,6 +18,7 @@ import com.patient.io.entity.NursePatientRelation;
 import com.patient.io.entity.Patient;
 import com.patient.io.entity.RecordCorrectionRequest;
 import com.patient.io.entity.ShiftHandover;
+import com.patient.io.entity.ShiftHandoverSpecial;
 import com.patient.io.entity.SysAdminUser;
 import com.patient.io.entity.SysUser;
 import com.patient.io.entity.Ward;
@@ -30,6 +31,7 @@ import com.patient.io.mapper.NurseScheduleMapper;
 import com.patient.io.mapper.PatientMapper;
 import com.patient.io.mapper.RecordCorrectionRequestMapper;
 import com.patient.io.mapper.ShiftHandoverMapper;
+import com.patient.io.mapper.ShiftHandoverSpecialMapper;
 import com.patient.io.mapper.SysAdminUserMapper;
 import com.patient.io.mapper.SysUserMapper;
 import com.patient.io.mapper.WardMapper;
@@ -67,6 +69,9 @@ public class ShiftHandoverService {
 
     @Autowired
     private ShiftHandoverMapper shiftHandoverMapper;
+
+    @Autowired
+    private ShiftHandoverSpecialMapper handoverSpecialMapper;
 
     @Autowired
     private PatientMapper patientMapper;
@@ -350,13 +355,16 @@ public class ShiftHandoverService {
         assertWardVisible(vo);
 
         Long currentNurseId = resolveCurrentNurseId();
-        String role = UserContext.getRole();
-        boolean isManager = "HEAD_NURSE".equals(role) || "SUPER_ADMIN".equals(role) || "HOSPITAL_ADMIN".equals(role);
-        if (!isManager && !isBlank(vo.getTargetReceiverIds()) && currentNurseId != null) {
-            Set<Long> allowed = parseIdSet(vo.getTargetReceiverIds());
-            if (!allowed.isEmpty() && !allowed.contains(currentNurseId)) {
-                throw new BusinessException(403, "该交班已指定由「" + vo.getTargetReceiverNames() + "」接班，请由指定接班人签名确认");
+        boolean isSubmitter = currentNurseId != null && currentNurseId.equals(vo.getSubmitBy());
+        Set<Long> allowed = parseIdSet(vo.getTargetReceiverIds());
+        if (!allowed.isEmpty()) {
+            // 指定了接班护士时，必须由指定接班人本人签名（交班人本人或他人不可代签）
+            if (currentNurseId == null || !allowed.contains(currentNurseId)) {
+                throw new BusinessException(403, "该交班已指定由「" + vo.getTargetReceiverNames() + "」接班，请由指定接班人本人签名确认");
             }
+        } else if (isSubmitter) {
+            // 未指定接班人时，交班人本人也不能自己给自己签名接班
+            throw new BusinessException(403, "您是本班交班人，请由下一班接班护士签名确认");
         }
 
         // 1. 落库接班签名与状态
@@ -377,7 +385,62 @@ public class ShiftHandoverService {
                 .set(ShiftHandover::getReceiverId, currentNurseId != null ? currentNurseId : UserContext.getUserId())
                 .eq(ShiftHandover::getId, id));
 
+        // 3. 联动确认同病区当日处于「待接班确认」状态的特殊交接班表，避免护士重复手写签名确认
+        autoConfirmSpecialHandoverOnReceive(vo, currentNurseId, receiverName, signatureUrl);
+
         return requireById(id);
+    }
+
+    /**
+     * 活页交班手写签名接班完成后，自动同步确认同病区当日及之前所有待接班确认的特殊交接班记录
+     * （含跨天夜班/历史遗留未确认单据），复用本次采集的电子签名，消除两套交班单重复确认的冗余操作。
+     */
+    private void autoConfirmSpecialHandoverOnReceive(ShiftHandoverVO vo,
+                                                     Long currentNurseId,
+                                                     String receiverName,
+                                                     String signatureUrl) {
+        if (vo == null || vo.getWardId() == null) {
+            return;
+        }
+        try {
+            LambdaQueryWrapper<ShiftHandoverSpecial> wrapper = new LambdaQueryWrapper<ShiftHandoverSpecial>()
+                    .eq(ShiftHandoverSpecial::getWardId, vo.getWardId())
+                    .eq(ShiftHandoverSpecial::getStatus, "SUBMITTED")
+                    .isNull(ShiftHandoverSpecial::getSuccessorConfirmTime);
+            if (vo.getShiftDate() != null) {
+                wrapper.le(ShiftHandoverSpecial::getHandoverDate, vo.getShiftDate());
+            }
+            List<ShiftHandoverSpecial> pendingSpecials = handoverSpecialMapper.selectList(wrapper);
+            if (pendingSpecials == null || pendingSpecials.isEmpty()) {
+                return;
+            }
+            LocalDateTime now = LocalDateTime.now();
+            String finalReceiverName = !isBlank(receiverName) ? receiverName.trim() : currentUserName();
+            for (ShiftHandoverSpecial sp : pendingSpecials) {
+                // 若指定了其他接班护士，非本人且非管理者不代签
+                if (sp.getSuccessorNurseId() != null && currentNurseId != null
+                        && !sp.getSuccessorNurseId().equals(currentNurseId)) {
+                    String role = UserContext.getRole();
+                    boolean isMgr = "HEAD_NURSE".equals(role) || "SUPER_ADMIN".equals(role) || "HOSPITAL_ADMIN".equals(role);
+                    if (!isMgr) {
+                        continue;
+                    }
+                }
+                if (sp.getSuccessorNurseId() == null && currentNurseId != null) {
+                    sp.setSuccessorNurseId(currentNurseId);
+                }
+                if (!isBlank(finalReceiverName)) {
+                    sp.setSuccessorNurseName(finalReceiverName);
+                }
+                sp.setSuccessorSignatureUrl(signatureUrl);
+                sp.setSuccessorConfirmTime(now);
+                handoverSpecialMapper.updateById(sp);
+                log.info("活页交班签名已自动联动确认特殊交接班表: specialId={}, wardId={}, date={}",
+                        sp.getId(), vo.getWardId(), sp.getHandoverDate());
+            }
+        } catch (Exception e) {
+            log.warn("联动确认特殊交接班表失败（不影响主交班）: {}", e.getMessage());
+        }
     }
 
     /**
@@ -522,12 +585,36 @@ public class ShiftHandoverService {
     public ShiftHandoverVO detail(Long id) {
         ShiftHandoverVO vo = requireById(id);
         assertWardVisible(vo);
+        fillSignPermission(vo, resolveCurrentNurseId());
         return vo;
     }
 
     /**
+     * 统一计算当前登录护士对某张交班单的接班签名权限：
+     * 1. 若指定了接班人（targetReceiverIds 非空）：仅指定接班人本人可签（老王交班给小王，只有小王能签）；
+     * 2. 若未指定接班人：同病区非交班人本人可签；
+     * 3. 仅 SUBMITTED 状态允许签名。
+     */
+    private void fillSignPermission(ShiftHandoverVO vo, Long currentNurseId) {
+        if (vo == null) return;
+        Set<Long> targets = parseIdSet(vo.getTargetReceiverIds());
+        boolean assigned = currentNurseId != null && !targets.isEmpty() && targets.contains(currentNurseId);
+        vo.setAssignedToMe(assigned);
+        if (!"SUBMITTED".equals(vo.getStatus())) {
+            vo.setCanSign(false);
+            return;
+        }
+        if (!targets.isEmpty()) {
+            vo.setCanSign(assigned);
+        } else {
+            boolean isSubmitter = currentNurseId != null && currentNurseId.equals(vo.getSubmitBy());
+            vo.setCanSign(currentNurseId != null && !isSubmitter);
+        }
+    }
+
+    /**
      * 护士端待接班列表：近 7 天「已提交（待签名）」与「已确认」。
-     * 待签名排在最前，方便接班护士一眼看到还没签的班次。
+     * 待我签名排在最前，方便接班护士一眼看到需要自己签的班次。
      */
     public Map<String, Object> pendingForNurse(Long wardId) {
         List<ShiftHandoverVO> items = shiftHandoverMapper.selectPendingForNurse(
@@ -539,17 +626,15 @@ public class ShiftHandoverService {
         int pending = 0;
         for (ShiftHandoverVO item : items) {
             enrichVO(item);
-            Set<Long> targets = parseIdSet(item.getTargetReceiverIds());
-            boolean mine = myNurseId != null && (targets.isEmpty() || targets.contains(myNurseId));
-            item.setAssignedToMe(myNurseId != null && !targets.isEmpty() && targets.contains(myNurseId));
-            if ("SUBMITTED".equals(item.getStatus()) && mine) {
+            fillSignPermission(item, myNurseId);
+            if ("SUBMITTED".equals(item.getStatus()) && Boolean.TRUE.equals(item.getCanSign())) {
                 pending++;
             }
         }
-        // 指定给当前护士的待签名排在最前
+        // 需要我签名的排最前，其次待他人签名的，最后已确认的
         items.sort((a, b) -> {
-            int sa = "SUBMITTED".equals(a.getStatus()) ? (Boolean.TRUE.equals(a.getAssignedToMe()) ? 0 : 1) : 2;
-            int sb = "SUBMITTED".equals(b.getStatus()) ? (Boolean.TRUE.equals(b.getAssignedToMe()) ? 0 : 1) : 2;
+            int sa = "SUBMITTED".equals(a.getStatus()) ? (Boolean.TRUE.equals(a.getCanSign()) ? 0 : 1) : 2;
+            int sb = "SUBMITTED".equals(b.getStatus()) ? (Boolean.TRUE.equals(b.getCanSign()) ? 0 : 1) : 2;
             return Integer.compare(sa, sb);
         });
 
