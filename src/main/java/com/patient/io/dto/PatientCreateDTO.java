@@ -29,6 +29,9 @@ public class PatientCreateDTO {
     private String admissionType; // ROUTINE(平诊), EMERGENCY(急诊)
     private Double weight;
     private String nursingLevel; // SPECIAL, LEVEL_1, LEVEL_2, LEVEL_3
+    private Integer ecgMonitoring; // 心电监测：0-否, 1-是（仅一级护理有效）
+    private Integer seriouslyIll;  // 告病重：0-否, 1-是（仅一级护理有效）
+    private Integer criticallyIll; // 告病危：0-否, 1-是（仅一级护理有效）
     private Integer needIoRecord; // 1-监测出入量, 0-不监测
     private String drainageTubes; // 留置管路
 

@@ -110,6 +110,7 @@ public class PatientServiceImpl extends ServiceImpl<PatientMapper, Patient> impl
         if (patient.getNursingLevel() == null) {
             patient.setNursingLevel("LEVEL_2");
         }
+        normalizeLevel1Flags(patient);
         save(patient);
 
         // 将床位标记为占用
@@ -184,6 +185,10 @@ public class PatientServiceImpl extends ServiceImpl<PatientMapper, Patient> impl
         if (updateDTO.getPatientType() != null) patient.setPatientType(updateDTO.getPatientType());
         if (updateDTO.getAdmissionType() != null) patient.setAdmissionType(updateDTO.getAdmissionType());
         if (updateDTO.getNursingLevel() != null) patient.setNursingLevel(updateDTO.getNursingLevel());
+        if (updateDTO.getEcgMonitoring() != null) patient.setEcgMonitoring(updateDTO.getEcgMonitoring());
+        if (updateDTO.getSeriouslyIll() != null) patient.setSeriouslyIll(updateDTO.getSeriouslyIll());
+        if (updateDTO.getCriticallyIll() != null) patient.setCriticallyIll(updateDTO.getCriticallyIll());
+        normalizeLevel1Flags(patient);
         if (updateDTO.getNeedIoRecord() != null) patient.setNeedIoRecord(updateDTO.getNeedIoRecord());
         if (updateDTO.getDrainageTubes() != null) patient.setDrainageTubes(updateDTO.getDrainageTubes());
         if (updateDTO.getAdmissionDate() != null) patient.setAdmissionDate(updateDTO.getAdmissionDate());
@@ -1291,6 +1296,27 @@ public class PatientServiceImpl extends ServiceImpl<PatientMapper, Patient> impl
         double hours = Math.max(0, minutes / 60.0);
         vo.setHoursSinceLastRecord(Math.round(hours * 10) / 10.0);
         vo.setIsMissed(hours >= 4);
+    }
+
+    /**
+     * 规范化一级护理专属标志位：仅一级护理（LEVEL_1）允许为 0/1，其余护理级别统一置 0。
+     */
+    private void normalizeLevel1Flags(Patient patient) {
+        if ("LEVEL_1".equals(patient.getNursingLevel())) {
+            patient.setEcgMonitoring(Integer.valueOf(1).equals(patient.getEcgMonitoring()) ? 1 : 0);
+            int serious = Integer.valueOf(1).equals(patient.getSeriouslyIll()) ? 1 : 0;
+            int critical = Integer.valueOf(1).equals(patient.getCriticallyIll()) ? 1 : 0;
+            // 若同时传入病重和病危，以病危优先
+            if (critical == 1) {
+                serious = 0;
+            }
+            patient.setSeriouslyIll(serious);
+            patient.setCriticallyIll(critical);
+        } else {
+            patient.setEcgMonitoring(0);
+            patient.setSeriouslyIll(0);
+            patient.setCriticallyIll(0);
+        }
     }
 
     private PatientVO convertToVO(Patient p, String wardName, DailySummary summary, String assignedNurseName) {

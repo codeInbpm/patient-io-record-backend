@@ -29,6 +29,9 @@ public class Patient implements Serializable {
     private String admissionType; // ROUTINE(平诊), EMERGENCY(急诊)
     private Double weight; // 体重(kg)
     private String nursingLevel; // SPECIAL(特级), LEVEL_1(一级), LEVEL_2(二级), LEVEL_3(三级)
+    private Integer ecgMonitoring; // 心电监测：0-否, 1-是（仅一级护理有效）
+    private Integer seriouslyIll;  // 告病重：0-否, 1-是（仅一级护理有效）
+    private Integer criticallyIll; // 告病危：0-否, 1-是（仅一级护理有效）
     private Integer needIoRecord; // 1-监测出入量, 0-不监测
     private String drainageTubes; // 留置管路，逗号分隔，如：CATHER,GASTRIC
     private LocalDate admissionDate;

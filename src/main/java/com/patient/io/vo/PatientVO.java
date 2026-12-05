@@ -21,6 +21,9 @@ public class PatientVO {
     private String admissionType; // ROUTINE, EMERGENCY
     private Double weight;
     private String nursingLevel; // SPECIAL, LEVEL_1, LEVEL_2, LEVEL_3
+    private Integer ecgMonitoring; // 心电监测：0-否, 1-是
+    private Integer seriouslyIll;  // 告病重：0-否, 1-是
+    private Integer criticallyIll; // 告病危：0-否, 1-是
     private Integer needIoRecord; // 1-监测, 0-不监测
     private String drainageTubes;
     private LocalDate admissionDate;
