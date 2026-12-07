@@ -3,6 +3,7 @@ package com.patient.io.service.impl;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
+import com.patient.io.common.BedNoComparator;
 import com.patient.io.common.BusinessException;
 import com.patient.io.common.DictDefaults;
 import com.patient.io.common.ScopeContext;
@@ -18,6 +19,7 @@ import com.patient.io.mapper.*;
 import com.patient.io.service.DictService;
 import com.patient.io.service.PatientService;
 import com.patient.io.vo.DictItemVO;
+import com.patient.io.vo.DischargedPatientVO;
 import com.patient.io.vo.PatientImportResultVO;
 import com.patient.io.vo.PatientVO;
 import org.springframework.beans.BeanUtils;
@@ -65,6 +67,9 @@ public class PatientServiceImpl extends ServiceImpl<PatientMapper, Patient> impl
 
     @Autowired
     private DictService dictService;
+
+    @Autowired
+    private PatientDischargeLogMapper dischargeLogMapper;
 
     @Override
     @Transactional(rollbackFor = Exception.class)
@@ -407,6 +412,10 @@ public class PatientServiceImpl extends ServiceImpl<PatientMapper, Patient> impl
             voList.add(vo);
         }
 
+        voList.sort(Comparator
+                .comparing(PatientVO::getBedNo, BedNoComparator.INSTANCE)
+                .thenComparing(PatientVO::getId, Comparator.nullsLast(Comparator.naturalOrder())));
+
         return voList;
     }
 
@@ -414,7 +423,33 @@ public class PatientServiceImpl extends ServiceImpl<PatientMapper, Patient> impl
     public PatientVO getPatientDetail(Long patientId) {
         Patient patient = getById(patientId);
         if (patient == null) {
-            throw new BusinessException("病人档案不存在");
+            // 已办理出院的患者已从在院表移除，从出区归档表兜底查询以支持「今/全出区」只读查阅历史信息
+            PatientDischargeLog discharged = dischargeLogMapper.selectOne(
+                    new LambdaQueryWrapper<PatientDischargeLog>()
+                            .eq(PatientDischargeLog::getPatientId, patientId)
+                            .orderByDesc(PatientDischargeLog::getId)
+                            .last("LIMIT 1"));
+            if (discharged == null) {
+                throw new BusinessException("病人档案不存在");
+            }
+            PatientVO archivedVO = new PatientVO();
+            archivedVO.setId(discharged.getPatientId());
+            archivedVO.setWardId(discharged.getWardId());
+            archivedVO.setWardName(discharged.getWardName());
+            archivedVO.setBedNo(discharged.getBedNo());
+            archivedVO.setPatientName(discharged.getPatientName());
+            archivedVO.setHospitalNo(discharged.getHospitalNo());
+            archivedVO.setGender(discharged.getGender());
+            archivedVO.setAge(discharged.getAge());
+            archivedVO.setDiagnosis(discharged.getDiagnosis());
+            archivedVO.setAdmissionType(discharged.getAdmissionType());
+            archivedVO.setSourceWardName(discharged.getSourceWardName());
+            archivedVO.setAssignedNurseId(discharged.getDutyNurseId());
+            archivedVO.setAssignedNurseName(discharged.getDutyNurseName());
+            archivedVO.setStatus(2);
+            archivedVO.setIsMyDuty(false);
+            archivedVO.setIsBound(false);
+            return archivedVO;
         }
         checkPermission(patient);
 
@@ -473,14 +508,75 @@ public class PatientServiceImpl extends ServiceImpl<PatientMapper, Patient> impl
     @Override
     @Transactional(rollbackFor = Exception.class)
     public void dischargePatient(Long patientId) {
-        String currentRole = UserContext.getRole();
-        if (!"HEAD_NURSE".equals(currentRole) && !"SUPER_ADMIN".equals(currentRole) && !"HOSPITAL_ADMIN".equals(currentRole)) {
-            throw new BusinessException(403, "无办理出院权限");
-        }
         Patient patient = getById(patientId);
         if (patient == null) {
             throw new BusinessException("病人不存在");
         }
+        String currentRole = UserContext.getRole();
+        boolean isAdminOrHead = "HEAD_NURSE".equals(currentRole)
+                || "SUPER_ADMIN".equals(currentRole)
+                || "HOSPITAL_ADMIN".equals(currentRole);
+
+        // 查询当前最新责任护士
+        LambdaQueryWrapper<NursePatientRelation> latestRelQuery = new LambdaQueryWrapper<>();
+        latestRelQuery.and(w -> {
+            w.eq(NursePatientRelation::getPatientId, patientId);
+            if (patient.getBedId() != null) {
+                w.or().eq(NursePatientRelation::getBedId, patient.getBedId());
+            }
+        }).orderByDesc(NursePatientRelation::getId).last("LIMIT 1");
+        NursePatientRelation latestRel = relationMapper.selectOne(latestRelQuery);
+        Long dutyNurseId = latestRel != null ? latestRel.getNurseId() : null;
+
+        if (!isAdminOrHead) {
+            if (!"NURSE".equals(currentRole)) {
+                throw new BusinessException(403, "无办理出院权限");
+            }
+            Long currentUserId = UserContext.getUserId();
+            SysUser currentUser = currentUserId != null ? userMapper.selectById(currentUserId) : null;
+            Long myNurseId = currentUser != null ? currentUser.getBindRefId() : null;
+            if (myNurseId == null || !Objects.equals(myNurseId, dutyNurseId)) {
+                throw new BusinessException(403, "您不是该床位的当班责任护士，无权办理出院");
+            }
+        }
+
+        // 0. 写入出区归档快照，支撑「今出区」「全出区」查询
+        Ward ward = patient.getWardId() != null ? wardMapper.selectById(patient.getWardId()) : null;
+        Nurse dutyNurse = dutyNurseId != null ? nurseMapper.selectById(dutyNurseId) : null;
+        String operatorName = currentRole;
+        Long currentUserId = UserContext.getUserId();
+        if (currentUserId != null) {
+            SysUser u = userMapper.selectById(currentUserId);
+            if (u != null) {
+                if (u.getBindRefId() != null) {
+                    Nurse opNurse = nurseMapper.selectById(u.getBindRefId());
+                    if (opNurse != null && opNurse.getRealName() != null) {
+                        operatorName = opNurse.getRealName();
+                    }
+                } else if (u.getNickname() != null) {
+                    operatorName = u.getNickname();
+                }
+            }
+        }
+        PatientDischargeLog logEntry = new PatientDischargeLog();
+        logEntry.setHospitalId(patient.getHospitalId());
+        logEntry.setPatientId(patient.getId());
+        logEntry.setPatientName(patient.getPatientName());
+        logEntry.setHospitalNo(patient.getHospitalNo());
+        logEntry.setGender(patient.getGender());
+        logEntry.setAge(patient.getAge());
+        logEntry.setWardId(patient.getWardId());
+        logEntry.setWardName(ward != null ? ward.getWardName() : "");
+        logEntry.setBedNo(patient.getBedNo());
+        logEntry.setDiagnosis(patient.getDiagnosis());
+        logEntry.setAdmissionType(patient.getAdmissionType());
+        logEntry.setSourceWardName(patient.getSourceWardName());
+        logEntry.setDischargeType("DISCHARGED");
+        logEntry.setDutyNurseId(dutyNurseId);
+        logEntry.setDutyNurseName(dutyNurse != null ? dutyNurse.getRealName() : null);
+        logEntry.setOperatorName(operatorName);
+        logEntry.setDischargeTime(LocalDateTime.now());
+        dischargeLogMapper.insert(logEntry);
 
         // 1. 释放原床位恢复为空闲状态
         if (patient.getBedId() != null) {
@@ -514,6 +610,50 @@ public class PatientServiceImpl extends ServiceImpl<PatientMapper, Patient> impl
 
         // 5. 按照用户明确需求：出院的数据直接物理删除！
         baseMapper.deletePhysicallyById(patientId);
+    }
+
+    @Override
+    public List<DischargedPatientVO> listDischargedPatients(Long wardId, String range) {
+        if (wardId == null) {
+            return Collections.emptyList();
+        }
+        LocalDateTime now = LocalDateTime.now();
+        LocalDateTime startTime;
+        LocalDateTime endTime;
+        if ("month".equalsIgnoreCase(range)) {
+            // 全出区：近一个月（30天）内出院/转出
+            startTime = now.minusDays(30);
+            endTime = now;
+        } else {
+            // 今出区：当天 00:00:00 ~ 23:59:59（当天24点前）
+            LocalDate today = LocalDate.now();
+            startTime = today.atStartOfDay();
+            endTime = today.atTime(23, 59, 59);
+        }
+
+        LambdaQueryWrapper<PatientDischargeLog> wrapper = new LambdaQueryWrapper<>();
+        wrapper.eq(PatientDischargeLog::getWardId, wardId)
+                .ge(PatientDischargeLog::getDischargeTime, startTime)
+                .le(PatientDischargeLog::getDischargeTime, endTime)
+                .orderByDesc(PatientDischargeLog::getDischargeTime)
+                .orderByDesc(PatientDischargeLog::getId);
+
+        List<PatientDischargeLog> logs = dischargeLogMapper.selectList(wrapper);
+        List<DischargedPatientVO> result = new ArrayList<>();
+        for (PatientDischargeLog item : logs) {
+            DischargedPatientVO vo = new DischargedPatientVO();
+            BeanUtils.copyProperties(item, vo);
+            vo.setLocked(true);
+            if ("TRANSFERRED_OUT".equals(item.getDischargeType())) {
+                String toWard = item.getToWardName() != null ? item.getToWardName() : "";
+                String toBed = item.getToBedNo() != null ? item.getToBedNo() : "";
+                vo.setStatusText("已转科至 " + toWard + (toBed.isEmpty() ? "" : (" " + toBed)));
+            } else {
+                vo.setStatusText("已出院");
+            }
+            result.add(vo);
+        }
+        return result;
     }
 
     @Override

@@ -2,6 +2,7 @@ package com.patient.io.service.impl;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
+import com.patient.io.common.BedNoComparator;
 import com.patient.io.common.BusinessException;
 import com.patient.io.common.UserContext;
 import com.patient.io.dto.BedCreateDTO;
@@ -40,7 +41,11 @@ public class BedServiceImpl extends ServiceImpl<BedMapper, Bed> implements BedSe
         wrapper.eq(Bed::getWardId, wardId)
                 .orderByAsc(Bed::getSortOrder)
                 .orderByAsc(Bed::getBedNo);
-        return list(wrapper);
+        List<Bed> list = list(wrapper);
+        list.sort(Comparator
+                .comparing((Bed b) -> b.getSortOrder() == null ? 0 : b.getSortOrder())
+                .thenComparing(Bed::getBedNo, BedNoComparator.INSTANCE));
+        return list;
     }
 
     @Override
@@ -59,6 +64,7 @@ public class BedServiceImpl extends ServiceImpl<BedMapper, Bed> implements BedSe
         bed.setRoomNo(createDTO.getRoomNo() != null ? createDTO.getRoomNo().trim() : null);
         bed.setBedNo(createDTO.getBedNo().trim());
         bed.setStatus(0); // 默认空床
+        bed.setEnabled(1); // 默认启用
         bed.setSortOrder(createDTO.getSortOrder() != null ? createDTO.getSortOrder() : 0);
         save(bed);
         return bed;

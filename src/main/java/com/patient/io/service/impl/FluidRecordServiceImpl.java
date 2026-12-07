@@ -51,6 +51,9 @@ public class FluidRecordServiceImpl implements FluidRecordService {
     private PatientMapper patientMapper;
 
     @Autowired
+    private PatientDischargeLogMapper dischargeLogMapper;
+
+    @Autowired
     private NursePatientRelationMapper relationMapper;
 
     @Autowired
@@ -223,6 +226,10 @@ public class FluidRecordServiceImpl implements FluidRecordService {
             throw new BusinessException("病人不存在");
         }
         checkRecordPermission(patient);
+        if (patient.getAdmissionDate() != null && dto.getRecordTime() != null
+                && dto.getRecordTime().toLocalDate().isBefore(patient.getAdmissionDate())) {
+            throw new BusinessException("记录时间不能早于入院时间（" + patient.getAdmissionDate() + "）");
+        }
 
         // T1-02: 前端幂等键防重（弱网超时或离线补传场景）
         String clientReqId = StrUtil.trimToNull(dto.getClientRequestId());
@@ -241,6 +248,7 @@ public class FluidRecordServiceImpl implements FluidRecordService {
         IntakeRecord record = new IntakeRecord();
         record.setPatientId(patient.getId());
         record.setWardId(patient.getWardId());
+        record.setBedNo(patient.getBedNo());
         record.setIntakeType(dto.getIntakeType());
         record.setSubType(dto.getSubType());
         record.setItemName(dto.getItemName());
@@ -284,6 +292,10 @@ public class FluidRecordServiceImpl implements FluidRecordService {
             throw new BusinessException("病人不存在");
         }
         checkRecordPermission(patient);
+        if (patient.getAdmissionDate() != null && dto.getRecordTime() != null
+                && dto.getRecordTime().toLocalDate().isBefore(patient.getAdmissionDate())) {
+            throw new BusinessException("记录时间不能早于入院时间（" + patient.getAdmissionDate() + "）");
+        }
 
         // T1-02: 前端幂等键防重（弱网超时或离线补传场景）
         String clientReqId = StrUtil.trimToNull(dto.getClientRequestId());
@@ -302,6 +314,7 @@ public class FluidRecordServiceImpl implements FluidRecordService {
         OutputRecord record = new OutputRecord();
         record.setPatientId(patient.getId());
         record.setWardId(patient.getWardId());
+        record.setBedNo(patient.getBedNo());
         record.setOutputType(dto.getOutputType());
         record.setAmount(dto.getAmount());
         record.setNatureOrColor(dto.getNatureOrColor());
@@ -512,29 +525,56 @@ public class FluidRecordServiceImpl implements FluidRecordService {
 
     @Override
     public DailyBalanceVO getDailyBalance(Long patientId, LocalDate date) {
+        return getDailyBalance(patientId, date, null);
+    }
+
+    @Override
+    public DailyBalanceVO getDailyBalance(Long patientId, LocalDate date, Long wardId) {
         Patient patient = patientMapper.selectById(patientId);
+        Long effectiveWardId = wardId;
         if (patient == null) {
-            throw new BusinessException("病人档案不存在");
+            PatientDischargeLog discharged = dischargeLogMapper.selectOne(
+                    new LambdaQueryWrapper<PatientDischargeLog>()
+                            .eq(PatientDischargeLog::getPatientId, patientId)
+                            .orderByDesc(PatientDischargeLog::getId)
+                            .last("LIMIT 1"));
+            if (discharged == null) {
+                throw new BusinessException("病人档案不存在");
+            }
+            patient = new Patient();
+            patient.setId(discharged.getPatientId());
+            patient.setWardId(discharged.getWardId());
+            patient.setPatientName(discharged.getPatientName());
+            patient.setBedNo(discharged.getBedNo());
+            if (effectiveWardId == null) {
+                effectiveWardId = discharged.getWardId();
+            }
         }
 
-        int cutoffHour = resolveWardCutoffHour(patient.getWardId());
+        int cutoffHour = resolveWardCutoffHour(effectiveWardId != null ? effectiveWardId : patient.getWardId());
         LocalDate currentClinicalDate = ClinicalDateUtil.currentClinicalDate(cutoffHour);
         if (date == null) {
             date = currentClinicalDate;
         }
 
-        // 查询当日临床统计周期的入量明细（优先按 recordDate，兼容历史按时间段）
+        // 查询当日临床统计周期的入量明细（若传入 wardId 则只看在本科室期间的记录）
         LambdaQueryWrapper<IntakeRecord> inWrapper = new LambdaQueryWrapper<>();
         inWrapper.eq(IntakeRecord::getPatientId, patientId)
-                .eq(IntakeRecord::getRecordDate, date)
-                .orderByAsc(IntakeRecord::getRecordTime);
+                .eq(IntakeRecord::getRecordDate, date);
+        if (wardId != null) {
+            inWrapper.eq(IntakeRecord::getWardId, wardId);
+        }
+        inWrapper.orderByAsc(IntakeRecord::getRecordTime);
         List<IntakeRecord> inList = intakeRecordMapper.selectList(inWrapper);
 
         // 查询当日出量明细
         LambdaQueryWrapper<OutputRecord> outWrapper = new LambdaQueryWrapper<>();
         outWrapper.eq(OutputRecord::getPatientId, patientId)
-                .eq(OutputRecord::getRecordDate, date)
-                .orderByAsc(OutputRecord::getRecordTime);
+                .eq(OutputRecord::getRecordDate, date);
+        if (wardId != null) {
+            outWrapper.eq(OutputRecord::getWardId, wardId);
+        }
+        outWrapper.orderByAsc(OutputRecord::getRecordTime);
         List<OutputRecord> outList = outputRecordMapper.selectList(outWrapper);
 
         // 收集所有录入人ID，统一解析其姓名与展示文本
@@ -571,6 +611,7 @@ public class FluidRecordServiceImpl implements FluidRecordService {
             RecordItemVO item = new RecordItemVO();
             item.setId(r.getId());
             item.setPatientId(r.getPatientId());
+            item.setBedNo(r.getBedNo());
             item.setCategory("INTAKE");
             item.setType(r.getIntakeType());
             item.setTypeText("入量 - " + formatIntakeType(r.getIntakeType(), r.getItemName()));
@@ -619,6 +660,7 @@ public class FluidRecordServiceImpl implements FluidRecordService {
             RecordItemVO item = new RecordItemVO();
             item.setId(r.getId());
             item.setPatientId(r.getPatientId());
+            item.setBedNo(r.getBedNo());
             item.setCategory("OUTPUT");
             item.setType(r.getOutputType());
             item.setTypeText("出量 - " + formatOutputType(r.getOutputType()));

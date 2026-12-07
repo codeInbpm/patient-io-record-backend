@@ -26,7 +26,9 @@ public class Patient implements Serializable {
     private Integer gender; // 1-男, 2-女
     private Integer age;
     private String patientType; // ADULT(成人), INFANT(婴儿)
-    private String admissionType; // ROUTINE(平诊), EMERGENCY(急诊)
+    private String admissionType; // ROUTINE(平诊), EMERGENCY(急诊), TRANSFER_IN(他科转入)
+    private Long sourceWardId; // 转入来源病区ID
+    private String sourceWardName; // 转入来源科室/病区名称
     private Double weight; // 体重(kg)
     private String nursingLevel; // SPECIAL(特级), LEVEL_1(一级), LEVEL_2(二级), LEVEL_3(三级)
     private Integer ecgMonitoring; // 心电监测：0-否, 1-是（仅一级护理有效）

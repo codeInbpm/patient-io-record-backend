@@ -21,6 +21,7 @@ public class Bed implements Serializable {
     private String roomNo; // 所属房间号，如 01号房间
     private String bedNo;
     private Integer status; // 0-空床, 1-已占用
+    private Integer enabled; // 1-启用, 0-停用
     private Integer sortOrder;
 
     @TableLogic

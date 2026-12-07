@@ -138,8 +138,9 @@ public class FluidRecordController {
     @GetMapping("/daily-balance")
     public Result<DailyBalanceVO> getDailyBalance(
             @RequestParam Long patientId,
-            @RequestParam(required = false) @DateTimeFormat(pattern = "yyyy-MM-dd") LocalDate date) {
-        return Result.success(fluidRecordService.getDailyBalance(patientId, date));
+            @RequestParam(required = false) @DateTimeFormat(pattern = "yyyy-MM-dd") LocalDate date,
+            @RequestParam(required = false) Long wardId) {
+        return Result.success(fluidRecordService.getDailyBalance(patientId, date, wardId));
     }
 
     @GetMapping("/history-summaries")

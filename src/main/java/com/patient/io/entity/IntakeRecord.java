@@ -21,6 +21,7 @@ public class IntakeRecord implements Serializable {
     private Long id;
     private Long patientId;
     private Long wardId;
+    private String bedNo; // 记录时床号快照（用于审计）
     private String intakeType; // ORAL, IV, NASOGASTRIC, OTHER
     private String subType;    // WATER, CONGEE, NOODLES, RICE_SOUP, LOTUS_STARCH, CUSTOM
     private String itemName;   // 温水, 藕粉等

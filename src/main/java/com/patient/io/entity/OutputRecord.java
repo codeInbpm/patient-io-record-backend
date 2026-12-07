@@ -21,6 +21,7 @@ public class OutputRecord implements Serializable {
     private Long id;
     private Long patientId;
     private Long wardId;
+    private String bedNo; // 记录时床号快照（用于审计）
     private String outputType; // URINE, STOOL, GASTRO_DRAINAGE, CHEST_DRAINAGE, OTHER_DRAINAGE
     private BigDecimal amount; // ml
     private String natureOrColor; // 淡黄清亮、稀便等

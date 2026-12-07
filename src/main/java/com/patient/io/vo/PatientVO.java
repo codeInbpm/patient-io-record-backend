@@ -18,7 +18,9 @@ public class PatientVO {
     private Integer gender;
     private Integer age;
     private String patientType; // ADULT, INFANT
-    private String admissionType; // ROUTINE, EMERGENCY
+    private String admissionType; // ROUTINE, EMERGENCY, TRANSFER_IN
+    private Long sourceWardId;
+    private String sourceWardName;
     private Double weight;
     private String nursingLevel; // SPECIAL, LEVEL_1, LEVEL_2, LEVEL_3
     private Integer ecgMonitoring; // 心电监测：0-否, 1-是

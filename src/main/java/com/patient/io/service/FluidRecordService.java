@@ -21,6 +21,8 @@ public interface FluidRecordService {
     void deleteOutputRecord(Long recordId);
     void deleteOutputRecord(Long recordId, String reason);
     DailyBalanceVO getDailyBalance(Long patientId, LocalDate date);
+
+    DailyBalanceVO getDailyBalance(Long patientId, LocalDate date, Long wardId);
     List<DailySummary> getHistoricalDailySummaries(Long patientId, Integer days);
     void refreshDailySummary(Long patientId, LocalDate date);
 

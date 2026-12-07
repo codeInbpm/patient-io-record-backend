@@ -401,6 +401,7 @@ public class InfusionServiceImpl implements InfusionService {
         patrol.setBedNo(record.getBedNo());
         patrol.setPatientName(record.getPatientName());
         patrol.setDripRate(dto.getDripRate());
+        patrol.setDripUnit("ML_H".equalsIgnoreCase(dto.getDripUnit()) ? "ML_H" : "DROP_MIN");
         patrol.setRemainingMl(dto.getRemainingMl());
         patrol.setStatus(status);
         patrol.setAbnormalReason(abnormalReason);

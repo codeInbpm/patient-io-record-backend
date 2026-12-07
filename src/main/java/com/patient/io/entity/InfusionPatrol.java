@@ -26,8 +26,11 @@ public class InfusionPatrol implements Serializable {
     private String bedNo;
     private String patientName;
 
-    /** 当前滴速（滴/分），可选 */
+    /** 当前滴速数值，可选 */
     private Integer dripRate;
+
+    /** 速度单位：DROP_MIN(滴/分), ML_H(ml/h) */
+    private String dripUnit;
 
     /** 估算剩余液量（ml），可选 */
     private Integer remainingMl;

@@ -9,6 +9,7 @@ import java.time.LocalDateTime;
 public class RecordItemVO {
     private Long id;
     private Long patientId;
+    private String bedNo;         // 记录时床号快照（审计用）
     private String category;      // INTAKE (入量), OUTPUT (出量)
     private String type;          // ORAL, IV, URINE, STOOL 等
     private String typeText;      // 口服-温水, 尿量 等展示文本

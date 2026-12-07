@@ -4,6 +4,7 @@ import com.patient.io.common.Result;
 import com.patient.io.dto.NurseAssignDTO;
 import com.patient.io.dto.PatientCreateDTO;
 import com.patient.io.service.PatientService;
+import com.patient.io.vo.DischargedPatientVO;
 import com.patient.io.vo.PatientImportResultVO;
 import com.patient.io.vo.PatientVO;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -70,15 +71,22 @@ public class PatientController {
     }
 
     /**
-     * 护士长：办理病人出院（释放床位）
-     */
-    /**
-     * 护士长：办理病人出院（释放床位）
+     * 护士长 / 当班责任护士：办理病人出院（释放床位并写入出区归档）
      */
     @PostMapping("/{id}/discharge")
     public Result<Void> dischargePatient(@PathVariable Long id) {
         patientService.dischargePatient(id);
         return Result.success();
+    }
+
+    /**
+     * 查询病区出区列表（今出区=today / 全出区=month，含办理出院与跨病区转出留痕）
+     */
+    @GetMapping("/discharged")
+    public Result<List<DischargedPatientVO>> listDischargedPatients(
+            @RequestParam Long wardId,
+            @RequestParam(defaultValue = "today") String range) {
+        return Result.success(patientService.listDischargedPatients(wardId, range));
     }
 
     /**
