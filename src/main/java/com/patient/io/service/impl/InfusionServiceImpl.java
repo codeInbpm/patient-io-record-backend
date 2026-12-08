@@ -227,8 +227,8 @@ public class InfusionServiceImpl implements InfusionService {
             wrapper.eq(InfusionRecord::getWardId, wardId);
         }
         wrapper.in(InfusionRecord::getStatus, Arrays.asList("COMPLETED", "STOPPED"))
-                .ge(InfusionRecord::getStartTime, date.atStartOfDay())
-                .le(InfusionRecord::getStartTime, date.atTime(23, 59, 59))
+                .ge(InfusionRecord::getActualEndTime, date.atStartOfDay())
+                .le(InfusionRecord::getActualEndTime, date.atTime(23, 59, 59))
                 .orderByDesc(InfusionRecord::getActualEndTime);
 
         List<InfusionRecord> list = infusionRecordMapper.selectList(wrapper);
