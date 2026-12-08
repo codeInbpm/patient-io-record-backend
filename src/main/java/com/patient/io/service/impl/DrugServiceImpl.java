@@ -172,7 +172,7 @@ public class DrugServiceImpl implements DrugService {
     }
 
     @Override
-    public DrugPageVO library(Long hospitalId, String keyword, Integer status, int page, int size) {
+    public DrugPageVO library(Long hospitalId, String keyword, Integer status, Integer highAlert, int page, int size) {
         Long hid = hospitalId == null ? 1L : hospitalId;
         int pageSize = size <= 0 || size > 100 ? 20 : size;
         int current = page <= 0 ? 1 : page;
@@ -180,10 +180,11 @@ public class DrugServiceImpl implements DrugService {
         String likeKw = "%" + escapeLike(kw) + "%";
         // 只接受 0/1/2，其它值视为不过滤，避免前端传空串时查出空列表
         Integer st = (status != null && (status == 0 || status == 1 || status == 2)) ? status : null;
+        Integer ha = (highAlert != null && (highAlert == 0 || highAlert == 1)) ? highAlert : null;
 
         DrugPageVO vo = new DrugPageVO();
-        vo.setTotal(drugDictMapper.countLibrary(hid, kw, likeKw, st));
-        List<DrugDict> rows = drugDictMapper.listLibrary(hid, kw, likeKw, st, pageSize, (current - 1) * pageSize);
+        vo.setTotal(drugDictMapper.countLibrary(hid, kw, likeKw, st, ha));
+        List<DrugDict> rows = drugDictMapper.listLibrary(hid, kw, likeKw, st, ha, pageSize, (current - 1) * pageSize);
         vo.setList(toVOs(rows));
         return vo;
     }

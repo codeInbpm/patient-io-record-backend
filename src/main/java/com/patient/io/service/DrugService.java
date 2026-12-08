@@ -26,8 +26,8 @@ public interface DrugService {
     /** 启用 / 停用：1-启用 2-停用 */
     void updateStatus(Long hospitalId, Long id, Integer status);
 
-    /** 我的药品库，含待确认与停用项；status 为空表示不过滤 */
-    DrugPageVO library(Long hospitalId, String keyword, Integer status, int page, int size);
+    /** 我的药品库，含待确认与停用项；status / highAlert 为空表示不过滤 */
+    DrugPageVO library(Long hospitalId, String keyword, Integer status, Integer highAlert, int page, int size);
 
     /** 药品库状态汇总：总数 / 启用 / 待确认 / 停用 / 高警示 */
     java.util.Map<String, Object> stats(Long hospitalId);

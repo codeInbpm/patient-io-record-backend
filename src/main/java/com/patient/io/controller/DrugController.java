@@ -54,10 +54,11 @@ public class DrugController {
     @GetMapping("/library")
     public Result<DrugPageVO> library(@RequestParam(value = "kw", required = false) String kw,
                                       @RequestParam(value = "status", required = false) Integer status,
+                                      @RequestParam(value = "highAlert", required = false) Integer highAlert,
                                       @RequestParam(value = "page", required = false, defaultValue = "1") Integer page,
                                       @RequestParam(value = "size", required = false, defaultValue = "20") Integer size,
                                       @RequestParam(value = "hospitalId", required = false) Long hospitalId) {
-        return Result.success(drugService.library(resolveHospital(hospitalId), kw, status,
+        return Result.success(drugService.library(resolveHospital(hospitalId), kw, status, highAlert,
                 page == null ? 1 : page, size == null ? 20 : size));
     }
 

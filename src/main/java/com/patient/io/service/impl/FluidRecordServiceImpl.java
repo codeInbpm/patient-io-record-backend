@@ -1131,12 +1131,26 @@ public class FluidRecordServiceImpl implements FluidRecordService {
             }
         }
 
+        List<PatientSummaryVO> summaryList = new ArrayList<>(pSumMap.values());
+        if (StrUtil.isNotBlank(kw)) {
+            String kwLower = kw.toLowerCase();
+            summaryList.removeIf(ps -> {
+                String patientMatchStr = StrUtil.nullToEmpty(ps.getPatientName())
+                        + StrUtil.nullToEmpty(ps.getBedNo())
+                        + StrUtil.nullToEmpty(ps.getHospitalNo())
+                        + StrUtil.nullToEmpty(ps.getAssignedNurseName());
+                boolean matchPatient = patientMatchStr.toLowerCase().contains(kwLower);
+                boolean hasMatchedRecords = ps.getRecordCount() > 0;
+                return !matchPatient && !hasMatchedRecords;
+            });
+        }
+
         resultVO.setTotalIntake(grandTotalIn);
         resultVO.setTotalOutput(grandTotalOut);
         resultVO.setNetBalance(grandTotalIn.subtract(grandTotalOut));
-        resultVO.setPatientCount(pSumMap.size());
+        resultVO.setPatientCount(summaryList.size());
         resultVO.setRecordCount(details.size());
-        resultVO.setPatientSummaries(new ArrayList<>(pSumMap.values()));
+        resultVO.setPatientSummaries(summaryList);
         resultVO.setRecords(details);
 
         return resultVO;

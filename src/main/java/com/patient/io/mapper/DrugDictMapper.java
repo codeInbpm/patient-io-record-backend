@@ -59,6 +59,9 @@ public interface DrugDictMapper extends BaseMapper<DrugDict> {
             + "<if test=\"status != null\">"
             + "  AND status = #{status} "
             + "</if>"
+            + "<if test=\"highAlert != null\">"
+            + "  AND is_high_alert = #{highAlert} "
+            + "</if>"
             + "ORDER BY CASE status WHEN 1 THEN 0 WHEN 0 THEN 1 ELSE 2 END,"
             + " COALESCE(use_count, 0) DESC, generic_name ASC, id ASC "
             + "LIMIT #{limit} OFFSET #{offset}"
@@ -67,6 +70,7 @@ public interface DrugDictMapper extends BaseMapper<DrugDict> {
                                @Param("kw") String kw,
                                @Param("likeKw") String likeKw,
                                @Param("status") Integer status,
+                               @Param("highAlert") Integer highAlert,
                                @Param("limit") int limit,
                                @Param("offset") int offset);
 
@@ -79,11 +83,15 @@ public interface DrugDictMapper extends BaseMapper<DrugDict> {
             + "<if test=\"status != null\">"
             + "  AND status = #{status} "
             + "</if>"
+            + "<if test=\"highAlert != null\">"
+            + "  AND is_high_alert = #{highAlert} "
+            + "</if>"
             + "</script>")
     int countLibrary(@Param("hospitalId") Long hospitalId,
                      @Param("kw") String kw,
                      @Param("likeKw") String likeKw,
-                     @Param("status") Integer status);
+                     @Param("status") Integer status,
+                     @Param("highAlert") Integer highAlert);
 
     /**
      * 药品库按状态汇总，供管理端顶部统计胶囊使用
