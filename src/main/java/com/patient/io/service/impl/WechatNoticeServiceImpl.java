@@ -24,6 +24,9 @@ public class WechatNoticeServiceImpl implements WechatNoticeService {
 
     private final NurseMapper nurseMapper;
 
+    @Value("${wechat.test-account.enabled:false}")
+    private boolean enabled;
+
     @Value("${wechat.test-account.appid:}")
     private String appId;
 
@@ -77,6 +80,9 @@ public class WechatNoticeServiceImpl implements WechatNoticeService {
 
     @Override
     public boolean sendTemplateNotice(String title, String bedNo, String patientName, String content, String remark, Collection<String> openids) {
+        if (!enabled) {
+            return false;
+        }
         if (CollUtil.isEmpty(openids)) {
             log.warn("发送通知被跳过: openids 为空");
             return false;
@@ -132,6 +138,9 @@ public class WechatNoticeServiceImpl implements WechatNoticeService {
 
     @Override
     public boolean sendToNurseOrAdmins(Long nurseId, String title, String bedNo, String patientName, String content, String remark) {
+        if (!enabled) {
+            return false;
+        }
         Set<String> targetOpenids = new HashSet<>();
 
         // 1. 如果指定了护士，查找该护士绑定的 openid

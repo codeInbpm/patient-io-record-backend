@@ -1,8 +1,10 @@
 package com.patient.io.task;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.patient.io.common.TenantContext;
 import com.patient.io.entity.InfusionRecord;
 import com.patient.io.mapper.InfusionRecordMapper;
+import com.patient.io.service.MiniappSubscribeService;
 import com.patient.io.service.WechatNoticeService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -11,21 +13,36 @@ import org.springframework.stereotype.Component;
 
 import java.time.Duration;
 import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 @Slf4j
 @Component
 @RequiredArgsConstructor
 public class InfusionMonitorTask {
 
+    private static final DateTimeFormatter WX_TIME_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm");
+
     private final InfusionRecordMapper infusionRecordMapper;
     private final WechatNoticeService wechatNoticeService;
+    private final MiniappSubscribeService miniappSubscribeService;
 
     /**
      * 每 1 分钟检查一次正在输液的患者，触发拔针/换药及超时微信通知
      */
     @Scheduled(cron = "0 */1 * * * ?")
     public void checkInfusionReminders() {
+        TenantContext.setIgnoreTenant(true);
+        try {
+            doCheckInfusionReminders();
+        } finally {
+            TenantContext.clear();
+        }
+    }
+
+    private void doCheckInfusionReminders() {
         LocalDateTime now = LocalDateTime.now();
 
         LambdaQueryWrapper<InfusionRecord> wrapper = new LambdaQueryWrapper<>();
@@ -60,6 +77,13 @@ public class InfusionMonitorTask {
                             content,
                             remark
                     );
+                    sendMiniappInfusionSubscribe(
+                            record,
+                            "超时未拔针告警",
+                            now,
+                            estEnd,
+                            "已超时" + Math.max(overMinutes, 1) + "分钟，请尽快处理"
+                    );
 
                     record.setRemindStatus(2);
                     infusionRecordMapper.updateById(record);
@@ -81,11 +105,40 @@ public class InfusionMonitorTask {
                             content,
                             remark
                     );
+                    sendMiniappInfusionSubscribe(
+                            record,
+                            "拔针/换药预提醒",
+                            now,
+                            estEnd,
+                            "预计" + Math.max(remainMinutes, 1) + "分钟后滴完，准备处理"
+                    );
 
                     record.setRemindStatus(1);
                     infusionRecordMapper.updateById(record);
                 }
             }
         }
+    }
+
+    private void sendMiniappInfusionSubscribe(InfusionRecord record, String taskTitle,
+                                              LocalDateTime now, LocalDateTime estEnd, String note) {
+        if (record.getNurseId() == null) {
+            return;
+        }
+        LocalDateTime start = record.getStartTime() != null ? record.getStartTime() : now;
+        String bedAndPatient = ((record.getBedNo() != null ? record.getBedNo() : "") + " " +
+                (record.getPatientName() != null ? record.getPatientName() : "")).trim();
+        Map<String, String> data = new LinkedHashMap<>();
+        data.put("thing1", taskTitle);
+        data.put("thing3", bedAndPatient.isEmpty() ? "输液患者" : bedAndPatient);
+        data.put("time7", start.format(WX_TIME_FMT));
+        data.put("time8", estEnd.format(WX_TIME_FMT));
+        data.put("thing4", note);
+        miniappSubscribeService.sendToNurse(
+                record.getNurseId(),
+                MiniappSubscribeService.KEY_INFUSION,
+                data,
+                "pages/infusion/list"
+        );
     }
 }

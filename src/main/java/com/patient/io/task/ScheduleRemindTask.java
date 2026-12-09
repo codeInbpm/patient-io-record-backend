@@ -1,6 +1,8 @@
 package com.patient.io.task;
 
+import com.patient.io.common.TenantContext;
 import com.patient.io.mapper.NurseScheduleMapper;
+import com.patient.io.service.MiniappSubscribeService;
 import com.patient.io.service.ScheduleService;
 import com.patient.io.service.WechatNoticeService;
 import lombok.extern.slf4j.Slf4j;
@@ -16,6 +18,7 @@ import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -30,6 +33,7 @@ import java.util.Map;
 public class ScheduleRemindTask {
 
     private static final DateTimeFormatter HH_MM = DateTimeFormatter.ofPattern("HH:mm");
+    private static final DateTimeFormatter WX_TIME_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm");
 
     @Autowired
     private NurseScheduleMapper nurseScheduleMapper;
@@ -39,6 +43,9 @@ public class ScheduleRemindTask {
 
     @Autowired
     private WechatNoticeService wechatNoticeService;
+
+    @Autowired
+    private MiniappSubscribeService miniappSubscribeService;
 
     @Autowired
     private JdbcTemplate jdbcTemplate;
@@ -51,7 +58,12 @@ public class ScheduleRemindTask {
         if (!enabled) {
             return;
         }
-        processRemindersAt(LocalDateTime.now());
+        TenantContext.setIgnoreTenant(true);
+        try {
+            processRemindersAt(LocalDateTime.now());
+        } finally {
+            TenantContext.clear();
+        }
     }
 
     /**
@@ -156,9 +168,17 @@ public class ScheduleRemindTask {
         boolean ok = wechatNoticeService.sendToNurseOrAdmins(
                 nurseId, title, bedInfo.toString(), nurseAndShift, content, remark);
 
+        Map<String, String> miniData = new LinkedHashMap<>();
+        miniData.put("time3", rs.getShiftStart().format(WX_TIME_FMT));
+        miniData.put("thing1", bedInfo.toString());
+        miniData.put("thing2", realName + "·" + shiftName + (rs.isEarlyShiftAdjusted() ? "（早班提醒）" : ""));
+        boolean miniOk = miniappSubscribeService.sendToNurse(
+                nurseId, MiniappSubscribeService.KEY_SCHEDULE, miniData, "pages/schedule/index");
+
+        boolean finalOk = ok || miniOk;
         recordRemindLog(scheduleId, hospitalId == null ? 1L : hospitalId, wardId, nurseId,
-                scheduleDate, shiftCode, rs.getShiftStart(), rs.getRemindAt(), ok, content);
-        return ok;
+                scheduleDate, shiftCode, rs.getShiftStart(), rs.getRemindAt(), finalOk, content);
+        return finalOk;
     }
 
     private String formatPrevNurses(List<Map<String, Object>> prevNurses) {

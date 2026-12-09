@@ -12,6 +12,7 @@ import com.patient.io.dto.RecordOutputDTO;
 import com.patient.io.entity.*;
 import com.patient.io.mapper.*;
 import com.patient.io.service.FluidRecordService;
+import com.patient.io.service.MiniappSubscribeService;
 import com.patient.io.service.RecordAuditService;
 import com.patient.io.util.ClinicalDateUtil;
 import com.patient.io.vo.*;
@@ -67,6 +68,9 @@ public class FluidRecordServiceImpl implements FluidRecordService {
 
     @Autowired
     private com.patient.io.service.WechatNoticeService wechatNoticeService;
+
+    @Autowired(required = false)
+    private MiniappSubscribeService miniappSubscribeService;
 
     @Autowired
     private RecordCorrectionRequestMapper recordCorrectionRequestMapper;
@@ -345,7 +349,62 @@ public class FluidRecordServiceImpl implements FluidRecordService {
         }
 
         refreshDailySummary(patient.getId(), record.getRecordDate());
+        notifyMelenaToResponsibleNurses(patient, record, isSelfPatient);
         return record.getId();
+    }
+
+    /**
+     * 出现黑便（如柏油样黑便）时，仅精准推送服务通知给该患者绑定的责任护士
+     */
+    private void notifyMelenaToResponsibleNurses(Patient patient, OutputRecord record, boolean isSelfPatient) {
+        if (miniappSubscribeService == null || patient == null || record == null) {
+            return;
+        }
+        String nature = StrUtil.nullToEmpty(record.getNatureOrColor());
+        String remark = StrUtil.nullToEmpty(record.getRemark());
+        if (!nature.contains("黑便") && !remark.contains("黑便")) {
+            return;
+        }
+        try {
+            LambdaQueryWrapper<NursePatientRelation> relQuery = new LambdaQueryWrapper<>();
+            relQuery.and(w -> {
+                w.eq(NursePatientRelation::getPatientId, patient.getId());
+                if (patient.getBedId() != null) {
+                    w.or().eq(NursePatientRelation::getBedId, patient.getBedId());
+                }
+            }).orderByDesc(NursePatientRelation::getId);
+            List<NursePatientRelation> rels = relationMapper.selectList(relQuery);
+            if (rels == null || rels.isEmpty()) {
+                return;
+            }
+            Set<Long> responsibleNurseIds = rels.stream()
+                    .map(NursePatientRelation::getNurseId)
+                    .filter(Objects::nonNull)
+                    .collect(Collectors.toCollection(LinkedHashSet::new));
+            if (responsibleNurseIds.isEmpty()) {
+                return;
+            }
+
+            String bedNo = StrUtil.blankToDefault(patient.getBedNo(), "");
+            String pName = StrUtil.blankToDefault(patient.getPatientName(), "患者");
+            String desc = StrUtil.isNotBlank(nature) ? nature : "黑便";
+            String timeStr = record.getRecordTime() != null
+                    ? record.getRecordTime().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"))
+                    : LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"));
+
+            Map<String, String> data = new LinkedHashMap<>();
+            data.put("thing4", "黑便异常告警");
+            data.put("thing3", (bedNo + " " + pName + " 出现" + desc).trim());
+            data.put("time6", timeStr);
+            data.put("thing5", isSelfPatient ? "患者/家属上报" : "值班护理记录");
+
+            String page = "pages/patient/detail?id=" + patient.getId();
+            for (Long nurseId : responsibleNurseIds) {
+                miniappSubscribeService.sendToNurse(nurseId, MiniappSubscribeService.KEY_IO_RECORD, data, page);
+            }
+        } catch (Exception e) {
+            log.warn("黑便异常通知责任护士失败 patientId={}, err={}", patient.getId(), e.getMessage());
+        }
     }
 
     @Override
